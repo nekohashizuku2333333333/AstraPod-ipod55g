@@ -165,6 +165,66 @@ bool browser_disk_hide_extension(bool isdir, int attr, int dirfilter)
     return false;
 }
 
+/* The filename identifies the translation on disk; both language pickers
+ * present its English name regardless of the currently active language. */
+static const char *language_list_name(const char *filename)
+{
+    static const struct { const char *filename, *name; } languages[] = {
+        {"arabic.lng", "Arabic"},
+        {"basque.lng", "Basque"},
+        {"bulgarian.lng", "Bulgarian"},
+        {"catala.lng", "Catalan"},
+        {"chinese-simp.lng", "Simplified Chinese"},
+        {"chinese-trad.lng", "Traditional Chinese"},
+        {"czech.lng", "Czech"},
+        {"dansk.lng", "Danish"},
+        {"deutsch.lng", "German"},
+        {"eesti.lng", "Estonian"},
+        {"english.lng", "English"},
+        {"english-us.lng", "American English"},
+        {"espanol.lng", "Spanish"},
+        {"esperanto.lng", "Esperanto"},
+        {"finnish.lng", "Finnish"},
+        {"francais.lng", "French"},
+        {"galego.lng", "Galician"},
+        {"greek.lng", "Greek"},
+        {"hebrew.lng", "Hebrew"},
+        {"hindi.lng", "Hindi"},
+        {"hrvatski.lng", "Croatian"},
+        {"islenska.lng", "Icelandic"},
+        {"italiano.lng", "Italian"},
+        {"japanese.lng", "Japanese"},
+        {"korean.lng", "Korean"},
+        {"latviesu.lng", "Latvian"},
+        {"lietuviu.lng", "Lithuanian"},
+        {"magyar.lng", "Hungarian"},
+        {"moldoveneste.lng", "Moldovan"},
+        {"nederlands.lng", "Dutch"},
+        {"norsk.lng", "Norwegian Bokmål"},
+        {"norsk-nynorsk.lng", "Norwegian Nynorsk"},
+        {"polski.lng", "Polish"},
+        {"portugues.lng", "Portuguese"},
+        {"portugues-brasileiro.lng", "Brazilian Portuguese"},
+        {"romaneste.lng", "Romanian"},
+        {"russian.lng", "Russian"},
+        {"slovak.lng", "Slovak"},
+        {"slovenscina.lng", "Slovenian"},
+        {"srpski.lng", "Serbian"},
+        {"svenska.lng", "Swedish"},
+        {"tagalog.lng", "Tagalog"},
+        {"thai.lng", "Thai"},
+        {"turkce.lng", "Turkish"},
+        {"ukrainian.lng", "Ukrainian"},
+        {"vietnamese.lng", "Vietnamese"},
+        {"vlaams.lng", "Flemish"},
+        {"walon.lng", "Walloon"},
+    };
+    for (size_t i = 0; i < ARRAYLEN(languages); ++i)
+        if (!strcasecmp(filename, languages[i].filename))
+            return languages[i].name;
+    return NULL;
+}
+
 static const char* browser_get_filename(int selected_item, void *data,
                                      char *buffer, size_t buffer_len)
 {
@@ -183,6 +243,13 @@ static const char* browser_get_filename(int selected_item, void *data,
         struct entry *entry = get_valid_entry(__func__, local_tc, selected_item);
         name = entry->name;
         attr = entry->attr;
+    }
+
+    if (*local_tc->dirfilter == SHOW_LNG && !(attr & ATTR_DIRECTORY))
+    {
+        const char *label = language_list_name(name);
+        if (label)
+            return label;
     }
 
     if(browser_disk_hide_extension((attr & ATTR_DIRECTORY), attr, *(local_tc->dirfilter)))

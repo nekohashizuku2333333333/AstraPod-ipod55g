@@ -1940,7 +1940,11 @@ const struct settings_list settings[] = {
                   "lyric highlight", NULL),
     OFFON_SETTING(0, lyric_backlight, LANG_LYRICS_BACKLIGHT, true,
                   "lyric backlight", NULL),
+#ifdef IPOD_VIDEO
+    TEXT_SETTING(0,lang_file,"lang","chinese-simp",LANG_DIR "/",".lng"),
+#else
     TEXT_SETTING(0,lang_file,"lang","",LANG_DIR "/",".lng"),
+#endif
     TEXT_SETTING(0,kbd_file,"kbd","-",ROCKBOX_DIR "/",".kbd"),
     CHOICE_SETTING(0, usb_charging, LANG_USB_CHARGING, TARGET_USB_CHARGING_DEFAULT, "usb charging",
                    "off,on,force", NULL, 3, ID2P(LANG_SET_BOOL_NO),
