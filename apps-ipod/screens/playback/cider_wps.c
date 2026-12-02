@@ -1,5 +1,6 @@
 /* Native WPS source data, no layout or input loop. GPL version 2+. */
 #include "config.h"
+#include "lang.h"
 #include "misc.h"
 #include "draw/bmp.h"
 #include "settings/settings.h"
@@ -136,7 +137,7 @@ bool cider_wps_poll(void)
     if (!cider_play_pending()) return true;
     if (cider_play_status() < 0)
     {
-        splashf(HZ, "%s play failed", cider_remote_name());
+        splashf(HZ, str(LANG_REMOTE_PLAY_FAILED), cider_remote_name());
         return !cider_connected() || cider_active();
     }
     return true;
@@ -185,13 +186,6 @@ bool cider_wps_action(int action)
             case ACTION_WPS_SKIPPREV:
                 cider_control("previous", 0);
                 break;
-            case ACTION_WPS_HOTKEY:
-                /* A-B repeat: SELECT+PLAY sets
-                 * A, then B, then clears; the host holds the markers. */
-                if (cider_mode_get(CIDER_MODE_REPEAT) == CIDER_REPEAT_AB)
-                    cider_control("ab-mark",
-                                  cider_position(&source, current_tick, HZ));
-                break;
         }
     switch (action)
     {
@@ -205,6 +199,7 @@ bool cider_wps_action(int action)
         case ACTION_WPS_MENU:
         case ACTION_WPS_CONTEXT:     /* Cider shuffle/repeat page, wps.c */
         case ACTION_WPS_QUICKSCREEN: /* Cider quick screen, wps.c */
+        case SYS_POWEROFF:
         case ACTION_WPS_STOP:
         case ACTION_AGENTS_COVERS:
         case ACTION_AGENTS_REMOTE_COVERS:

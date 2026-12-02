@@ -38,6 +38,9 @@
 #include "serial.h"
 #include "power.h"
 #include "powermgmt.h"
+#if defined(IPOD_6G) && defined(ASTRAPOD_ROCK_COMPAT) && !defined(SIMULATOR)
+#include "ghost-volume-trace.h"
+#endif
 #ifdef IPOD_NANO2G
 #include "pmu-target.h"
 #endif
@@ -93,6 +96,25 @@ static int int_btn = BUTTON_NONE;
 static struct semaphore button_init_wakeup;
 #endif
 
+#ifdef HAVE_WHEEL_DETENT_MODE
+#include "button-clickwheel-detent.inc"
+#endif
+
+#if defined(IPOD_6G) && defined(HAVE_USB_PODLINK)
+/* Written by the USB thread and cleared by the physical button scan. */
+static volatile bool virtual_hold;
+
+bool button_virtual_hold(void)
+{
+    return virtual_hold;
+}
+
+void button_set_virtual_hold(bool enabled)
+{
+    virtual_hold = enabled;
+}
+#endif
+
 #ifdef CPU_PP
 static void opto_i2c_init(void)
 {
@@ -130,6 +152,16 @@ static inline int ipod_4g_button_read(void)
                 btn |= BUTTON_PLAY;
             if (status & 0x00001000)
                 btn |= BUTTON_MENU;
+#if defined(IPOD_6G) && defined(HAVE_USB_PODLINK)
+            if (virtual_hold)
+            {
+                /* Keep click detection available while ignoring wheel touch. */
+                wheel_position = -1;
+                wheel_is_touched = false;
+                old_wheel_value = -1;
+                return btn;
+            }
+#endif
             if (status & 0x40000000) 
             {
                 unsigned long usec = USEC_TIMER;
@@ -142,6 +174,10 @@ static inline int ipod_4g_button_read(void)
                 backlight_on();
                 reset_poweroff_timer();
                 
+#ifdef HAVE_WHEEL_DETENT_MODE
+                if (wheel_handle_detents(whl, usec))
+                    return btn;
+#endif
                 /* Check whether the scrollwheel was untouched by accident or by will. */
                 /* This is needed because wheel may be untoched very shortly during rotation */
                 if ( (!wheel_is_touched) && TIME_AFTER(usec, last_wheel_usec + WHEEL_UNTOUCH_TIMEOUT) )
@@ -473,7 +509,11 @@ bool button_hold(void)
     else PCON15 = (PCON15 & ~0xffff0000) | 0x22220000;
     return value;
 #elif CONFIG_CPU==S5L8702 || CONFIG_CPU==S5L8720
+#if defined(IPOD_6G) && defined(HAVE_USB_PODLINK)
+    return virtual_hold || pmu_holdswitch_locked();
+#else
     return pmu_holdswitch_locked();
+#endif
 #endif
 }
 
@@ -507,19 +547,33 @@ int button_read_device(void)
         return 0;
 #endif
     static bool hold_button = false;
-    bool hold_button_old;
+#if defined(IPOD_6G) && defined(HAVE_USB_PODLINK)
+    static bool wheel_hold = false;
+    bool wheel_hold_old = wheel_hold;
+    wheel_hold = pmu_holdswitch_locked();
+    if (!wheel_hold && int_btn != BUTTON_NONE)
+        virtual_hold = false;
+#endif
 
     /* normal buttons */
-    hold_button_old = hold_button;
+    bool hold_button_old = hold_button;
     hold_button = button_hold();
 
-    if (hold_button != hold_button_old)
-    {
 #ifndef BOOTLOADER
+    if (hold_button != hold_button_old)
         backlight_hold_changed(hold_button);
 #endif
-        
-        if (hold_button)
+
+#if defined(IPOD_6G) && defined(HAVE_USB_PODLINK)
+    /* The physical switch also cuts the wheel's supply. Keep the
+     * controller running during virtual Hold to detect the unlock press. */
+    if (wheel_hold != wheel_hold_old)
+#else
+    bool wheel_hold = hold_button;
+    if (hold_button != hold_button_old)
+#endif
+    {
+        if (wheel_hold)
         {
 #ifdef CPU_PP
             /* lock -> disable wheel sensor */
@@ -559,11 +613,23 @@ int button_read_device(void)
     /* not gated by the hold switch, matching the OF: the inline remote
      * keeps working while the device is locked */
     int remote = mikey_button_read();
+#if defined(IPOD_6G) && defined(ASTRAPOD_ROCK_COMPAT) && !defined(SIMULATOR)
+    ghost_volume_button_sources(btn & BUTTON_MAIN, btn & BUTTON_REMOTE,
+                                remote);
+#endif
     /* A multimedia code reuses the wheel buttons' bits (PLAYPAUSE carries
      * SELECT's, VOLUME_UP PLAY's), so it replaces them rather than mixing
      * into a code that means neither. */
     if (remote)
         btn = (btn & ~BUTTON_MAIN) | remote;
+#endif
+#if defined(IPOD_6G) && defined(HAVE_USB_PODLINK)
+    if (btn & BUTTON_REMOTE
+#ifdef HAVE_MIKEY_REMOTE
+        || remote
+#endif
+        )
+        virtual_hold = false;
 #endif
     return btn;
 }

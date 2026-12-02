@@ -15,7 +15,6 @@
 #define STOCK_LEAVE_US 500000u
 /* The 200-unit band holds at most 14 covers at 15-unit spacing. */
 #define STOCK_MAX_VISIBLE 16
-#define STOCK_STARTS (2 * STOCK_MAX_VISIBLE)
 
 struct stock_pose {
     int32_t x, y, z, yaw;
@@ -25,14 +24,25 @@ struct stock_pose {
 struct stock_edge { int32_t x, top, bottom, depth; };
 struct stock_visible { int album; struct stock_pose pose; bool linear; };
 
-enum stock_phase { STOCK_REST, STOCK_ENTER, STOCK_MENU_ENTER, STOCK_SCROLL, STOCK_LEAVE };
+/* The two ULTRA phases are Fruit Company Ultra's flight, in ultra_flow.c. */
+enum stock_phase { STOCK_REST, STOCK_ENTER, STOCK_MENU_ENTER, STOCK_SCROLL, STOCK_LEAVE,
+                   STOCK_ULTRA_ENTER, STOCK_ULTRA_LEAVE };
 struct stock_flow {
     int count, selected, first, length;
     uint32_t start_us;
     enum stock_phase phase;
     bool playback_walls, reverse_walls;
-    struct stock_pose start[STOCK_STARTS];
+    /* Scrolls land on ultra_flow_scroll() instead of stock's quintic. */
+    bool spring;
+    struct stock_pose start[STOCK_MAX_VISIBLE];
 };
+
+/* A multiple of 32, as stock_progress() needs. */
+#define STOCK_ULTRA_SCROLL_US 704000u
+struct stock_pose ultra_flow_pose(bool leave, int rel, struct stock_pose rest,
+                                  uint32_t elapsed);
+uint32_t ultra_flow_length(bool leave);
+int ultra_flow_scroll(uint32_t elapsed);
 
 static inline int stock_abs(int n)
 {
@@ -116,15 +126,46 @@ static inline void stock_enter(struct stock_flow *f, int count, int selected,
     }
 }
 
+/* Every cover takes its resting place from flight. */
+static inline void stock_ultra_enter(struct stock_flow *f, int count,
+                                     int selected, uint32_t now)
+{
+    stock_init(f, count, selected, now, false);
+    f->phase = STOCK_ULTRA_ENTER;
+}
+
 static inline bool stock_entering(const struct stock_flow *f)
 {
-    return f->phase == STOCK_ENTER || f->phase == STOCK_MENU_ENTER;
+    return f->phase == STOCK_ENTER || f->phase == STOCK_MENU_ENTER ||
+           f->phase == STOCK_ULTRA_ENTER;
+}
+
+static inline int stock_anchor(const struct stock_flow *f, int slot)
+{
+    return slot < 0 ? 0 : slot >= f->length ? f->length - 1 : slot;
 }
 
 static inline int stock_scroll_progress(const struct stock_flow *f, uint32_t now)
 {
-    return f->phase == STOCK_SCROLL ?
-           stock_progress(now - f->start_us, STOCK_SCROLL_US, false) : STOCK_ONE;
+    if (f->phase != STOCK_SCROLL)
+        return STOCK_ONE;
+    if (!f->spring)
+        return stock_progress(now - f->start_us, STOCK_SCROLL_US, false);
+
+    int e = ultra_flow_scroll(now - f->start_us);
+    if (e > STOCK_ONE) {
+        int slot = f->selected - f->first;
+        int anchor = stock_anchor(f, slot);
+        int64_t x = f->start[anchor].x +
+                    (int64_t)(slot - anchor) * STOCK_SPACING * STOCK_ONE;
+        int64_t distance = x < 0 ? -x : x;
+        const int span = 2 * STOCK_BAND * STOCK_ONE;
+        /* Scale the overshoot of long flicks to one strip's travel so the
+         * row stays in view at either end of the library. */
+        if (distance > span)
+            e = STOCK_ONE + (e - STOCK_ONE) * (int64_t)span / distance;
+    }
+    return e;
 }
 
 static inline struct stock_visible stock_current(const struct stock_flow *f,
@@ -132,10 +173,15 @@ static inline struct stock_visible stock_current(const struct stock_flow *f,
 {
     int rel = album - f->selected;
     int i = album - f->first;
-    int anchor = i < 0 ? 0 : i >= f->length ? f->length - 1 : i;
+    int anchor = stock_anchor(f, i);
     struct stock_pose a = f->start[anchor], b = stock_slot_base(rel);
     int64_t from_slots = i - anchor, to_slots = rel;
     uint32_t elapsed = now - f->start_us;
+    if (f->phase == STOCK_ULTRA_ENTER || f->phase == STOCK_ULTRA_LEAVE)
+        return (struct stock_visible){album,
+            ultra_flow_pose(f->phase == STOCK_ULTRA_LEAVE, rel, a, elapsed),
+            f->phase == STOCK_ULTRA_ENTER &&
+                elapsed >= ultra_flow_length(false)};
     /* The menu runs its authored poses on a clock compressed to 3/8 time.
      * Clamp before rescaling so a late sample cannot wrap the clock. */
     if (f->phase == STOCK_MENU_ENTER)
@@ -174,12 +220,19 @@ static inline struct stock_visible stock_current(const struct stock_flow *f,
     }
     int64_t x = entry_offset + a.x + stock_mul(b.x - a.x, e) +
                 STOCK_SPACING * (from_slots * (STOCK_ONE - e) + to_slots * e);
+    /* A spring's overshoot carries on past the centre's turn, never past
+     * a wall's edge-on stop. */
+    int32_t yaw = a.yaw + stock_mul(b.yaw - a.yaw, e);
+    if (f->spring && yaw > 90 * STOCK_ONE)
+        yaw = 90 * STOCK_ONE;
+    else if (f->spring && yaw < -90 * STOCK_ONE)
+        yaw = -90 * STOCK_ONE;
     struct stock_visible v = {
         .album = album,
         .pose = { x < INT32_MIN ? INT32_MIN : x > INT32_MAX ? INT32_MAX : (int32_t)x,
                   a.y + stock_mul(b.y - a.y, e),
                   a.z + stock_mul(b.z - a.z, e),
-                  a.yaw + stock_mul(b.yaw - a.yaw, e),
+                  yaw,
                   a.width_delta ? stock_mul(a.width_delta, STOCK_ONE - e) : 0,
                   a.height_delta ? stock_mul(a.height_delta, STOCK_ONE - e) : 0 },
         .linear = e >= 65209  /* ceil(0.995 * 65536) */
@@ -208,28 +261,17 @@ static inline int stock_first(const struct stock_flow *f, uint32_t now, int e)
 
 static inline void stock_snapshot(struct stock_flow *f, uint32_t now)
 {
-    struct stock_pose next[STOCK_STARTS];
+    struct stock_pose next[STOCK_MAX_VISIBLE];
     int e = stock_scroll_progress(f, now);
     int first = stock_first(f, now, e);
-    if (f->phase == STOCK_SCROLL && first > 0) {
-        --first;
-        /* Retain the target and its adjacent wall when input outruns the
-         * visible strip. Only these offscreen poses differ from translating a
-         * neighbour by one slot. The visible strip always has room. */
-        int left = f->selected > 0 ? f->selected - 1 : 0;
-        if (first > left) {
-            int extend = first - left;
-            first -= extend < STOCK_MAX_VISIBLE ? extend : STOCK_MAX_VISIBLE;
-        }
-    }
     int n = 0;
-    for (int a = first; a < f->count && n < STOCK_STARTS; ++a) {
+    for (int a = first; a < f->count && n < STOCK_MAX_VISIBLE; ++a) {
         if (f->phase != STOCK_SCROLL && n == f->length)
             break;
         struct stock_pose p = stock_current(f, a, now, e).pose;
-        next[n++] = p;
-        if (f->phase == STOCK_SCROLL && p.x >= STOCK_BAND * STOCK_ONE && a > f->selected)
+        if (f->phase == STOCK_SCROLL && p.x >= STOCK_BAND * STOCK_ONE && n)
             break;
+        next[n++] = p;
     }
     for (int i = 0; i < n; ++i)
         f->start[i] = next[i];
@@ -240,7 +282,7 @@ static inline void stock_snapshot(struct stock_flow *f, uint32_t now)
 
 static inline void stock_scroll(struct stock_flow *f, int steps, uint32_t now)
 {
-    if (!f->count || f->phase == STOCK_LEAVE)
+    if (!f->count || f->phase == STOCK_LEAVE || f->phase == STOCK_ULTRA_LEAVE)
         return;
     if (steps < -f->selected)
         steps = -f->selected;
@@ -261,12 +303,23 @@ static inline void stock_leave(struct stock_flow *f, uint32_t now)
     f->reverse_walls = false;
 }
 
+/* Every cover recedes into flight from where it is. */
+static inline void stock_ultra_leave(struct stock_flow *f, uint32_t now)
+{
+    stock_snapshot(f, now);
+    f->phase = STOCK_ULTRA_LEAVE;
+}
+
 static inline bool stock_animating(const struct stock_flow *f, uint32_t now)
 {
     uint32_t duration = STOCK_SCROLL_US;
     if (f->phase == STOCK_REST || !f->count)
         return false;
-    if (f->phase == STOCK_LEAVE)
+    if (f->phase == STOCK_ULTRA_ENTER || f->phase == STOCK_ULTRA_LEAVE)
+        duration = ultra_flow_length(f->phase == STOCK_ULTRA_LEAVE);
+    else if (f->phase == STOCK_SCROLL && f->spring)
+        duration = STOCK_ULTRA_SCROLL_US;
+    else if (f->phase == STOCK_LEAVE)
         duration = f->reverse_walls ? STOCK_LEAVE_US : 250000;
     else if (f->phase == STOCK_MENU_ENTER)
         duration = STOCK_MENU_TIME(STOCK_MENU_AUTHORED_US);
@@ -288,6 +341,7 @@ static inline int stock_sample(const struct stock_flow *f, uint32_t now,
         /* Playback and entry walls remain visible until their last pixels
          * cross the viewport edge. Scrolling recycles at the world band. */
         if (!stock_entering(f) && !f->playback_walls &&
+            f->phase != STOCK_ULTRA_LEAVE &&
             (v.pose.x <= -STOCK_BAND * STOCK_ONE || v.pose.x >= STOCK_BAND * STOCK_ONE))
             continue;
         int pos = n++;

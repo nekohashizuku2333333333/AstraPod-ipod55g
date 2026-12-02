@@ -10,7 +10,7 @@ def fn(s,n):
 q=(S/'apps-ipod/screens/playback/quick_screen.c').read_text();a=(S/'apps-ipod/input/action.c').read_text();k=(S/'apps-ipod/input/keymap_ipod.c').read_text()
 names=['button_context_standard','button_context_wps','button_context_quickscreen','remote_button_context_standard','remote_button_context_wps','remote_button_context_quickscreen']
 tables='\n'.join(re.search(r'static const struct button_mapping '+n+r'\[\].*?\n};',k,re.S).group() for n in names)
-actions=sorted(set(re.findall(r'\bACTION_\w+',tables+fn(q,'gui_syncquickscreen_run')+fn(q,'gui_quickscreen_do_button')))|{'ACTION_UNKNOWN'})
+actions=sorted((set(re.findall(r'\bACTION_\w+',tables+fn(q,'gui_syncquickscreen_run')+fn(q,'gui_quickscreen_do_button')))|{'ACTION_UNKNOWN'})-{'ACTION_REPEAT'})
 pre=r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -36,6 +36,7 @@ pre=r'''
 #define ID2P(n) ((const unsigned char*)((n)==1?"Shuffle":(n)==2?"Repeat":"Brightness"))
 #define SYS_EVENT 0x80000000u
 #define BUTTON_MULTIMEDIA 0x10000000
+#define BUTTON_MULTIMEDIA_PLAYPAUSE (BUTTON_MULTIMEDIA|1)
 #define CONTEXT_STD 1
 #define CONTEXT_WPS 2
 #define CONTEXT_QUICKSCREEN 3
@@ -57,6 +58,7 @@ pre=r'''
 #define QUICKSCREEN_OK 0
 #define QUICKSCREEN_IN_USB 1
 #define QUICKSCREEN_CHANGED 4
+#define QUICKSCREEN_RESTORED 8
 #define QUICKSCREEN_GOTO_SHORTCUTS_MENU 2
 #define QUICKSCREEN_TOP 0
 #define QUICKSCREEN_LEFT 1
@@ -64,6 +66,7 @@ pre=r'''
 #define QUICKSCREEN_BOTTOM 3
 #define QUICKSCREEN_ITEM_COUNT 4
 #define LANG_VOLUME 3
+#define LANG_BRIGHTNESS 99
 struct viewport{int dummy;};
 enum screen_type{SCREEN_MAIN};enum quickscreen_item{dummy_item};
 #define F_BOOL_SETTING 1
@@ -73,6 +76,8 @@ enum screen_type{SCREEN_MAIN};enum quickscreen_item{dummy_item};
 #define F_TABLE_SETTING 16
 #define F_ALLOW_ARBITRARY_VALS 32
 #define HASFLAG(s,f) (((s)->flags&(f))!=0)
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#define MAX(a,b) ((a)>(b)?(a):(b))
 #define ACTION_REPEAT 128
 struct int_setting {int min,max,step;void(*option_callback)(int);};
 struct bool_setting {void(*option_callback)(bool);};
@@ -91,11 +96,13 @@ static void backlight_set_brightness(int v){applied=v;}
 static bool is_setting_quickscreenable(const struct settings_list*s){(void)s;return true;}
 static void settings_mark_user_tweak(const struct settings_list*s){assert(s);tweaks++;}
 static void settings_save(void){saves++;}
-static struct {bool talk_menu;int playlist_shuffle,repeat_mode;const struct settings_list*qs_items[4];}global_settings;
+static struct {bool talk_menu;int shuffle_mode,repeat_mode;const struct settings_list*qs_items[4];}global_settings;
+#define playlist_shuffle shuffle_mode
 static struct {int volume;}global_status;
 static int modes[2],cvol,localsteps;
-static bool source_cider;
+static bool source_cider,hud_mode;
 static bool cider_active(void){return source_cider;}
+static bool agents_fruit_nav(void){return false;}
 static int get_current_activity(void){return ACTIVITY_QUICKSCREEN;}
 static bool agents_nav_has(int n){(void)n;return false;}
 static int cider_mode_get(int m){return modes[m];}
@@ -136,9 +143,10 @@ pre+=tables+fn(a,'action_code_worker')+fn(a,'remote_context')+fn(a,'remote_volum
 pre+=re.sub(r'^#include .*\n','',(S/'apps-ipod/input/agents_remote.c').read_text(),flags=re.M)
 pre+=fn(q,'cider_slot_mode')+fn(q,'cider_slot')+fn(q,'quickscreen_title')+fn(q,'quickscreen_value')
 pre+=r'''
-struct quickscreen_page { struct { bool active; } sheet; int sheet_handle; };
+struct quickscreen_page { struct { bool active; } sheet; int sheet_handle; bool hud; };
 static bool ui_flush_inhibited(void){return false;}
 static void ui_inhibit_flush(bool on){assert(!on);}
+static void ui_flush_dirty(void){}
 static int ui_sheet_timeout(void *sheet,int timeout){(void)sheet;return timeout;}
 static void default_event_handler(int action){(void)action;}
 static bool album_palette_needs_repaint(void){return false;}
@@ -162,6 +170,7 @@ static void quickscreen_update(struct gui_quickscreen*q,enum quickscreen_item it
 static void quickscreen_cleanup(void*p){(void)p;cleans++;cider_quickscreen=false;}
 static void quickscreen_draw_cb(unsigned short id,void*d,void*u){(void)id;(void)d;(void)u;}
 static void push_current_activity(int a){(void)a;}
+static void action_wait_for_release_preserve_queue(void){}
 static void viewportmanager_theme_enable(int i,bool b,struct viewport*p){(void)i;(void)b;(void)p;}
 static void add_event_ex(int i,bool b,void(*cb)(unsigned short,void*,void*),void*p){(void)i;(void)b;(void)cb;(void)p;}
 static int default_event_handler_ex(int b,void(*cleanup)(void*),void*p){(void)b;(void)cleanup;(void)p;return 0;}
@@ -185,14 +194,19 @@ pre=pre.replace('PRODUCTION_OPTION_STEP',fn((S/'apps-ipod/widgets/option_select.
 loop=fn(q,'gui_syncquickscreen_run')
 start=loop.index('    qs->view_handle =')
 end=loop.index('    while (true)',start)
-loop=loop[:start]+'''    struct quickscreen_page view_storage={0}, *view=&view_storage;
+loop=loop[:start]+'''    struct quickscreen_page view_storage={.hud=hud_mode}, *view=&view_storage;
     qs->view=view;
     quickscreen_update(qs, QUICKSCREEN_ITEM_COUNT);
 '''+loop[end:]
 start=loop.index('    if (view->sheet_handle > 0)')
 end=loop.index('    /* Notify that',start)
 loop=loop[:start]+loop[end:]
-pre+=fn(q,'gui_quickscreen_do_button')+loop
+pre+=fn(q,'qs_tall_range')+fn(q,'gui_quickscreen_do_button')+loop
+pre+=r'''
+static const char*cfg_names[]={"brightness","eq enabled"};
+static const struct settings_list*cfg_settings[2];
+static const struct settings_list*find_setting_by_cfgname(const char*n){for(int i=0;i<2;i++)if(!strcmp(n,cfg_names[i]))return cfg_settings[i];return NULL;}
+'''+fn((S/'apps-ipod/settings/settings_list.c').read_text(),'qs_load_from_cfg')
 if 'static int quick_screen_run(' in q:
  pre+=fn(q,'quick_screen_run')+fn(q,'quick_screen_quick')+fn(q,'quick_screen_cider')+fn(q,'quick_screen_current')
 else:
@@ -278,6 +292,34 @@ int main(void){
  add(BUTTON_LEFT,1,0,0);add(BUTTON_RIGHT,1,1,0);
  add(BUTTON_RC_MENU,1,1,0);add(BUTTON_RC_MENU|BUTTON_REL,1,1,0);
  quick_screen_current(ACTION_STD_QUICKSCREEN,NULL);assert(!saves&&!tweaks&&brightness==32);
+ /* The full-screen page shows TOP/BOTTOM brightness as one tall item: MENU
+  * raises and PLAY lowers it a sixteenth of its range, stopping at the
+  * ends, while LEFT and RIGHT step only their own settings. */
+ hud_mode=true;source_cider=false;kind=1;reset();brightness=56;applied=-1;saves=0;
+ global_settings.playlist_shuffle=0;global_settings.repeat_mode=0;
+ addb(BUTTON_MENU,60);addb(BUTTON_MENU|BUTTON_REL,60);
+ addb(BUTTON_MENU|BUTTON_REPEAT,63);addb(BUTTON_MENU,63);addb(BUTTON_MENU|BUTTON_REL,63);
+ addb(BUTTON_PLAY,59);addb(BUTTON_PLAY|BUTTON_REL,59);
+ add(BUTTON_LEFT,0,0,0);add(BUTTON_LEFT|BUTTON_REL,0,0,0);
+ add(BUTTON_RIGHT,0,0,0);add(BUTTON_RIGHT|BUTTON_REL,0,0,0);
+ add(BUTTON_SELECT,0,0,0);add(BUTTON_SELECT|BUTTON_REL,0,0,0);
+ quick_screen_current(ACTION_STD_QUICKSCREEN,NULL);
+ assert(step==limit&&brightness==59&&applied==59&&saves==1);
+ assert(global_settings.playlist_shuffle==1&&global_settings.repeat_mode==1);
+ reset();brightness=5;
+ addb(BUTTON_PLAY,1);addb(BUTTON_PLAY|BUTTON_REPEAT,1);addb(BUTTON_PLAY,1);
+ add(BUTTON_SELECT,0,0,0);add(BUTTON_SELECT|BUTTON_REL,0,0,0);
+ quick_screen_current(ACTION_STD_QUICKSCREEN,NULL);assert(brightness==1&&applied==1);
+ hud_mode=false;
+ /* A slot saved as Enable EQ, as the four-tile page wrote it, loads as
+  * Brightness, so the right column is one tall item again. */
+ {struct settings_list eq={.lang_id=5};cfg_settings[0]=&bright;cfg_settings[1]=&eq;
+  const struct settings_list*slot=&left;char eqname[]="eq enabled",name[]="brightness",none[]="-";
+  qs_load_from_cfg(&slot,eqname);assert(slot==&bright);
+  slot=NULL;qs_load_from_cfg(&slot,name);assert(slot==&bright);
+  qs_load_from_cfg(&slot,none);assert(!slot);}
+ puts("Legacy slot: eq enabled loads as brightness PASS");
+ puts("Page brightness: MENU raises, PLAY lowers, a sixteenth of the range a step, clamped; LEFT/RIGHT untouched PASS");
  puts("FU34 local/Cider brightness: body MENU/PLAY, remote Up/Down, native step/callback/limits/persistence, native TOP/BOTTOM; remote Menu/Play and body Select exit PASS");
 
  puts("FU32 production key worker + quickscreen loop + native Cider values: device/remote arrows, wheel, physical MENU TOP, remote MENU/centre exit, Play-hold context PASS");

@@ -14,6 +14,8 @@
 #include "action.h"
 #include "button.h"
 #include "settings/settings.h"
+#include "ui/native_theme_runtime.h"
+#include "plugins/rock_compat.h"
 
 /*
  * The format of the list is as follows
@@ -140,18 +142,23 @@ static const struct button_mapping button_context_music_quiz[]  = {
     LAST_ITEM_IN_LIST
 }; /* button_context_music_quiz */
 
-/* System > Agents is a list where Play is held to talk to the computer: the
- * press and the release each act, and the repeats in between are claimed so
- * nothing else sees them. A release is taken whatever came before it, so a
- * hold always ends. LEFT held repeats Backspace in the usage view. */
+/* Directions commit on release so a held button cannot approve or deny. */
 static const struct button_mapping button_context_agents[]  = {
-    { ACTION_AGENTS_TALK,       BUTTON_PLAY,                 BUTTON_NONE },
-    { ACTION_NONE,              BUTTON_PLAY|BUTTON_REPEAT,   BUTTON_NONE },
-    { ACTION_AGENTS_TALK_END,   BUTTON_PLAY|BUTTON_REL,      BUTTON_NONE },
-    { ACTION_AGENTS_LEFT_REPEAT, BUTTON_LEFT|BUTTON_REPEAT,  BUTTON_NONE },
+    { ACTION_AGENTS_TALK,         BUTTON_PLAY,                 BUTTON_NONE },
+    { ACTION_NONE,                BUTTON_PLAY|BUTTON_REPEAT,   BUTTON_NONE },
+    { ACTION_AGENTS_TALK_END,     BUTTON_PLAY|BUTTON_REL,      BUTTON_NONE },
+    { ACTION_AGENTS_LEFT_DOWN,    BUTTON_LEFT,                 BUTTON_NONE },
+    { ACTION_AGENTS_RIGHT_DOWN,   BUTTON_RIGHT,                BUTTON_NONE },
+    { ACTION_AGENTS_LEFT,         BUTTON_LEFT|BUTTON_REL,      BUTTON_NONE },
+    { ACTION_AGENTS_RIGHT,        BUTTON_RIGHT|BUTTON_REL,     BUTTON_NONE },
+    { ACTION_AGENTS_LEFT_REPEAT,  BUTTON_LEFT|BUTTON_REPEAT,   BUTTON_NONE },
+    { ACTION_AGENTS_RIGHT_REPEAT, BUTTON_RIGHT|BUTTON_REPEAT,  BUTTON_NONE },
+    { ACTION_AGENTS_SELECT_DOWN,  BUTTON_SELECT,               BUTTON_NONE },
+    { ACTION_AGENTS_SELECT_REPEAT, BUTTON_SELECT|BUTTON_REPEAT, BUTTON_NONE },
+    { ACTION_AGENTS_SELECT_UP,    BUTTON_SELECT|BUTTON_REL,     BUTTON_NONE },
 
     LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_LIST)
-}; /* button_context_agents */
+};
 
 static const struct button_mapping button_context_tree[]  = {
     { ACTION_TREE_WPS,          BUTTON_PLAY|BUTTON_REL,      BUTTON_PLAY },
@@ -177,6 +184,17 @@ static const struct button_mapping button_context_tree_scroll_lr[]  = {
     LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_CUSTOM|CONTEXT_TREE),
 }; /* button_context_tree_scroll_lr */
 
+static const struct button_mapping button_context_paged_list[] = {
+    { ACTION_LISTTREE_PGUP, BUTTON_LEFT, BUTTON_NONE },
+    { ACTION_LISTTREE_PGDOWN, BUTTON_RIGHT, BUTTON_NONE },
+    { ACTION_NONE, BUTTON_LEFT | BUTTON_REL, BUTTON_NONE },
+    { ACTION_NONE, BUTTON_RIGHT | BUTTON_REL, BUTTON_NONE },
+    { ACTION_NONE, BUTTON_LEFT | BUTTON_REPEAT, BUTTON_NONE },
+    { ACTION_NONE, BUTTON_RIGHT | BUTTON_REPEAT, BUTTON_NONE },
+    { ACTION_STD_CANCEL, BUTTON_MENU | BUTTON_REL, BUTTON_MENU },
+    LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_TREE)
+};
+
 static const struct button_mapping button_context_wps[]  = {
     { ACTION_WPS_PLAY,      BUTTON_PLAY|BUTTON_REL,         BUTTON_PLAY },
     { ACTION_WPS_CONTEXT,   BUTTON_PLAY|BUTTON_REPEAT,      BUTTON_PLAY },
@@ -192,7 +210,6 @@ static const struct button_mapping button_context_wps[]  = {
     { ACTION_WPS_VOLUP,     BUTTON_SCROLL_FWD|BUTTON_REPEAT,    BUTTON_NONE },
     { ACTION_WPS_BROWSE,    BUTTON_SELECT|BUTTON_REL,           BUTTON_SELECT },
     { ACTION_WPS_CONTEXT,   BUTTON_SELECT|BUTTON_REPEAT,        BUTTON_SELECT },
-    { ACTION_WPS_HOTKEY,        BUTTON_SELECT|BUTTON_PLAY,      BUTTON_NONE },
     { ACTION_WPS_MENU,          BUTTON_MENU|BUTTON_REL,         BUTTON_MENU },
     { ACTION_WPS_QUICKSCREEN,   BUTTON_MENU|BUTTON_REPEAT,      BUTTON_MENU },
 
@@ -404,7 +421,12 @@ static const struct button_mapping button_context_usb_hid_mode_mouse[] = {
  *****************************************************************************/
 
 static const struct button_mapping remote_button_context_agents[] = {
-    { ACTION_AGENTS_LEFT_REPEAT, BUTTON_RC_LEFT|BUTTON_REPEAT, BUTTON_NONE },
+    { ACTION_AGENTS_LEFT_DOWN,    BUTTON_RC_LEFT,                BUTTON_NONE },
+    { ACTION_AGENTS_RIGHT_DOWN,   BUTTON_RC_RIGHT,               BUTTON_NONE },
+    { ACTION_AGENTS_LEFT,         BUTTON_RC_LEFT|BUTTON_REL,     BUTTON_NONE },
+    { ACTION_AGENTS_RIGHT,        BUTTON_RC_RIGHT|BUTTON_REL,    BUTTON_NONE },
+    { ACTION_AGENTS_LEFT_REPEAT,  BUTTON_RC_LEFT|BUTTON_REPEAT,  BUTTON_NONE },
+    { ACTION_AGENTS_RIGHT_REPEAT, BUTTON_RC_RIGHT|BUTTON_REPEAT, BUTTON_NONE },
     { ACTION_AGENTS_REMOTE_TALK, BUTTON_RC_PLAY, BUTTON_NONE },
     { ACTION_AGENTS_DISCARD, BUTTON_RC_PLAY|BUTTON_REL|BUTTON_REPEAT,
       BUTTON_NONE },
@@ -414,15 +436,16 @@ static const struct button_mapping remote_button_context_agents[] = {
       BUTTON_NONE },
     { ACTION_STD_NEXT, BUTTON_RC_VOL_DOWN|BUTTON_REL|BUTTON_REPEAT,
       BUTTON_NONE },
-    { ACTION_LISTTREE_PGUP, BUTTON_RC_VOL_UP, BUTTON_NONE },
-    { ACTION_LISTTREE_PGUP, BUTTON_RC_VOL_UP|BUTTON_REPEAT, BUTTON_NONE },
-    { ACTION_LISTTREE_PGDOWN, BUTTON_RC_VOL_DOWN, BUTTON_NONE },
-    { ACTION_LISTTREE_PGDOWN, BUTTON_RC_VOL_DOWN|BUTTON_REPEAT, BUTTON_NONE },
+    { ACTION_STD_PREV, BUTTON_RC_VOL_UP, BUTTON_NONE },
+    { ACTION_STD_PREVREPEAT, BUTTON_RC_VOL_UP|BUTTON_REPEAT, BUTTON_NONE },
+    { ACTION_STD_NEXT, BUTTON_RC_VOL_DOWN, BUTTON_NONE },
+    { ACTION_STD_NEXTREPEAT, BUTTON_RC_VOL_DOWN|BUTTON_REPEAT, BUTTON_NONE },
     { ACTION_STD_MENU, BUTTON_RC_MENU|BUTTON_REL, BUTTON_RC_MENU },
     { ACTION_STD_QUICKSCREEN, BUTTON_RC_MENU|BUTTON_REPEAT, BUTTON_RC_MENU },
     /* EP0 supplies a complete host-classified Select gesture. */
-    { ACTION_NONE, BUTTON_RC_SELECT, BUTTON_NONE },
-    { ACTION_STD_OK, BUTTON_RC_SELECT|BUTTON_REL, BUTTON_NONE },
+    { ACTION_AGENTS_SELECT_DOWN, BUTTON_RC_SELECT, BUTTON_NONE },
+    { ACTION_AGENTS_SELECT_REPEAT, BUTTON_RC_SELECT|BUTTON_REPEAT, BUTTON_NONE },
+    { ACTION_AGENTS_SELECT_UP, BUTTON_RC_SELECT|BUTTON_REL, BUTTON_NONE },
     LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_STD)
 };
 
@@ -472,7 +495,6 @@ static const struct button_mapping remote_button_context_wps[]  = {
     { ACTION_WPS_STOPSEEK,  BUTTON_RC_LEFT|BUTTON_REL,    BUTTON_RC_LEFT|BUTTON_REPEAT },
     { ACTION_WPS_BROWSE,    BUTTON_RC_SELECT|BUTTON_REL,           BUTTON_RC_SELECT },
     { ACTION_WPS_CONTEXT,   BUTTON_RC_SELECT|BUTTON_REPEAT,        BUTTON_RC_SELECT },
-    { ACTION_WPS_HOTKEY,    BUTTON_RC_SELECT|BUTTON_PLAY,          BUTTON_NONE },
     { ACTION_WPS_MENU,      BUTTON_RC_MENU|BUTTON_REL,             BUTTON_RC_MENU },
     { ACTION_WPS_QUICKSCREEN,   BUTTON_RC_MENU|BUTTON_REPEAT,      BUTTON_RC_MENU },
     { ACTION_WPS_NEXT_ALBUM,    BUTTON_RC_NEXT_ALBUM,              BUTTON_NONE },
@@ -544,12 +566,14 @@ static const struct button_mapping* get_context_mapping_remote( int context )
     {
         case CONTEXT_AGENTS:
             return remote_button_context_agents;
+        case CONTEXT_VIDEO_PLAYBACK:
         case CONTEXT_WPS:
             return remote_button_context_wps;
         case CONTEXT_TREE:
         case CONTEXT_MAINMENU:
         case CONTEXT_CUSTOM|CONTEXT_TREE:
             return remote_button_context_tree;
+        case CONTEXT_PAGED_LIST:
         case CONTEXT_LIST:
         case CONTEXT_BOOKMARKSCREEN:
             return remote_button_context_list;
@@ -564,6 +588,55 @@ static const struct button_mapping* get_context_mapping_remote( int context )
 }
 #endif /* BUTTON_REMOTE != 0 */
 
+/* Wheel-navigation overrides keep SELECT and MENU available in editors. */
+#ifdef HAVE_RECORDING
+static const struct button_mapping wheel_recording[] = {
+    { ACTION_REC_PAUSE,    BUTTON_SELECT|BUTTON_REL,        BUTTON_SELECT },
+    { ACTION_REC_NEWFILE,  BUTTON_SELECT|BUTTON_REPEAT,     BUTTON_SELECT },
+    { ACTION_STD_CANCEL,   BUTTON_MENU|BUTTON_REL,          BUTTON_MENU },
+    { ACTION_STD_MENU,     BUTTON_MENU|BUTTON_REPEAT,       BUTTON_MENU },
+    LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_STD)
+};
+#endif
+
+static const struct button_mapping wheel_list_select[] = {
+    { ACTION_LS_TOGGLE,   BUTTON_SELECT|BUTTON_REL,      BUTTON_SELECT },
+    { ACTION_NONE,        BUTTON_SELECT|BUTTON_REPEAT,   BUTTON_NONE },
+    { ACTION_LS_MENU,     BUTTON_MENU|BUTTON_REPEAT,     BUTTON_MENU },
+    { ACTION_STD_CANCEL,  BUTTON_MENU|BUTTON_REL,        BUTTON_MENU },
+    LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_STD)
+};
+
+static const struct button_mapping wheel_grid[] = {
+    { ACTION_STD_CANCEL,  BUTTON_MENU|BUTTON_REL,        BUTTON_MENU },
+    { ACTION_STD_CONTEXT, BUTTON_SELECT|BUTTON_REPEAT,   BUTTON_SELECT },
+    LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_STD)
+};
+
+static const struct button_mapping wheel_eq[] = {
+    { ACTION_SETTINGS_INC,       BUTTON_SCROLL_FWD,                BUTTON_NONE },
+    { ACTION_SETTINGS_INCREPEAT, BUTTON_SCROLL_FWD|BUTTON_REPEAT,   BUTTON_NONE },
+    { ACTION_SETTINGS_DEC,       BUTTON_SCROLL_BACK,               BUTTON_NONE },
+    { ACTION_SETTINGS_DECREPEAT, BUTTON_SCROLL_BACK|BUTTON_REPEAT,  BUTTON_NONE },
+    { ACTION_STD_OK,             BUTTON_SELECT|BUTTON_REL,         BUTTON_SELECT },
+    { ACTION_TIME_DOWN,          BUTTON_SELECT|BUTTON_REPEAT,      BUTTON_SELECT },
+    { ACTION_STD_CANCEL,         BUTTON_MENU|BUTTON_REL,           BUTTON_MENU },
+    { ACTION_STD_CONTEXT,        BUTTON_MENU|BUTTON_REPEAT,        BUTTON_MENU },
+    LAST_ITEM_IN_LIST
+};
+
+static const struct button_mapping wheel_keyboard[] = {
+    { ACTION_KBD_UP,        BUTTON_SCROLL_BACK,               BUTTON_NONE },
+    { ACTION_KBD_UP,        BUTTON_SCROLL_BACK|BUTTON_REPEAT, BUTTON_NONE },
+    { ACTION_KBD_DOWN,      BUTTON_SCROLL_FWD,                BUTTON_NONE },
+    { ACTION_KBD_DOWN,      BUTTON_SCROLL_FWD|BUTTON_REPEAT,  BUTTON_NONE },
+    { ACTION_KBD_SELECT,    BUTTON_SELECT|BUTTON_REL,         BUTTON_SELECT },
+    { ACTION_KBD_DONE,      BUTTON_SELECT|BUTTON_REPEAT,      BUTTON_SELECT },
+    { ACTION_KBD_ABORT,     BUTTON_MENU|BUTTON_REL,           BUTTON_MENU },
+    { ACTION_KBD_BACKSPACE, BUTTON_MENU|BUTTON_REPEAT,        BUTTON_NONE },
+    LAST_ITEM_IN_LIST
+};
+
 /* get_context_mapping returns a pointer to one of the above defined arrays depending on the context */
 const struct button_mapping* get_context_mapping(int context)
 {
@@ -576,6 +649,7 @@ const struct button_mapping* get_context_mapping(int context)
     {
         case CONTEXT_STD:
             return button_context_standard;
+        case CONTEXT_VIDEO_PLAYBACK:
         case CONTEXT_WPS:
             return button_context_wps;
 
@@ -587,6 +661,9 @@ const struct button_mapping* get_context_mapping(int context)
         case CONTEXT_CUSTOM|CONTEXT_TREE:
             return button_context_tree;
 
+        case CONTEXT_PAGED_LIST:
+            return button_context_paged_list;
+
         case CONTEXT_LIST:
             return button_context_standard;
 
@@ -597,17 +674,20 @@ const struct button_mapping* get_context_mapping(int context)
             return button_context_music_quiz;
 
         case CONTEXT_LIST_SELECT:
-            return button_context_list_select;
+            return !rock_ui_raw() && ui_wheel_navigation() ? wheel_list_select :
+                   button_context_list_select;
 
         case CONTEXT_AGENTS:
             return button_context_agents;
 
         case CONTEXT_SETTINGS_TIME:
         case CONTEXT_SETTINGS_COLOURCHOOSER:
-            return button_context_settings_grid;
+            return !rock_ui_raw() && ui_wheel_navigation() ? wheel_grid :
+                   button_context_settings_grid;
 
         case CONTEXT_SETTINGS_EQ:
-            return button_context_settings_eq;
+            return !rock_ui_raw() && ui_wheel_navigation() ? wheel_eq :
+                   button_context_settings_eq;
         case CONTEXT_SETTINGS:
         case CONTEXT_SETTINGS_RECTRIGGER:
             return button_context_settings;
@@ -619,11 +699,13 @@ const struct button_mapping* get_context_mapping(int context)
             return button_context_quickscreen;
 #ifdef HAVE_RECORDING
         case CONTEXT_RECSCREEN:
-            return button_context_recscreen;
+            return !rock_ui_raw() && ui_wheel_navigation() ? wheel_recording :
+                   button_context_recscreen;
 #endif
         case CONTEXT_KEYBOARD:
         case CONTEXT_MORSE_INPUT:
-            return button_context_keyboard;
+            return !rock_ui_raw() && ui_wheel_navigation() ? wheel_keyboard :
+                   button_context_keyboard;
         case CONTEXT_USB_HID:
             return button_context_usb_hid;
         case CONTEXT_USB_HID_MODE_MULTIMEDIA:

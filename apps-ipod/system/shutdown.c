@@ -51,6 +51,8 @@
 #include "playlist/playlist.h"
 #include "database/tagcache.h"
 #include "screens/system/usb_screen.h"
+#include "screens/system/power_stock.h"
+#include "screens/fruit_menu.h"
 #include "metadata/book_resume.h"
 #include "screens/playback/wps.h"      /* pause_action, unpause_action */
 #include "screens/browse/browser.h"  /* browser_flush, browser_restore */
@@ -60,6 +62,9 @@
 #include "app_util.h"
 #include "shutdown.h"
 #include "output_pause.h"
+#if defined(IPOD_6G) && defined(ASTRAPOD_ROCK_COMPAT) && !defined(SIMULATOR)
+#include "ghost-volume-trace.h"
+#endif
 #include "ui/scene.h"
 
 #ifdef BOOTFILE
@@ -97,6 +102,11 @@ static bool clean_shutdown(enum shutdown_type sd_type,
 #endif
     {
         bool batt_safe = battery_level_safe();
+#if defined(IPOD_6G) && defined(ASTRAPOD_ROCK_COMPAT) && !defined(SIMULATOR)
+        ghost_volume_trace(GHOST_CLEAN_SHUTDOWN, sd_type, battery_voltage(),
+                           battery_level());
+        ghost_volume_trace_flush();
+#endif
 
         if (batt_safe)
         {
@@ -110,21 +120,28 @@ static bool clean_shutdown(enum shutdown_type sd_type,
             level = battery_level();
             if (level > 10 || level < 0)
             {
-                if (global_settings.show_shutdown_message)
+                if (global_settings.show_shutdown_message &&
+                    !fruit_menu_active())
                     splash(0, str(LANG_SHUTTINGDOWN));
             }
             else
             {
                 msg_id = LANG_WARNING_BATTERY_LOW;
-                splashf(0, "%s %s", str(LANG_WARNING_BATTERY_LOW),
-                                    str(LANG_SHUTTINGDOWN));
+                if (fruit_menu_active())
+                    power_stock_low_battery_screen(false);
+                else
+                    splashf(0, "%s %s", str(LANG_WARNING_BATTERY_LOW),
+                                        str(LANG_SHUTTINGDOWN));
             }
         }
         else
         {
             msg_id = LANG_WARNING_BATTERY_EMPTY;
-            splashf(0, "%s %s", str(LANG_WARNING_BATTERY_EMPTY),
-                                str(LANG_SHUTTINGDOWN));
+            if (fruit_menu_active())
+                power_stock_low_battery_screen(true);
+            else
+                splashf(0, "%s %s", str(LANG_WARNING_BATTERY_EMPTY),
+                                    str(LANG_SHUTTINGDOWN));
         }
 
         rock_resident_shutdown(batt_safe);
@@ -371,8 +388,8 @@ long default_event_handler_ex(long event, void (*callback)(void *), void *parame
 #endif
 #ifdef HAVE_USB_CONFIRM
         case SYS_USB_CONFIRM:
-            gui_usb_confirm_run(button_get_data());
-            button_queue_post(BUTTON_REDRAW, 0);
+            if (gui_usb_confirm_run(button_get_data()))
+                button_queue_post(BUTTON_REDRAW, 0);
             break;
 #endif
 #if CONFIG_CPU == S5L8702 && !defined(SIMULATOR)
@@ -513,6 +530,14 @@ long default_event_handler_ex(long event, void (*callback)(void *), void *parame
             else
                 sd_type = SHUTDOWN_REBOOT;
 
+            if (sd_type == SHUTDOWN_POWER_OFF && fruit_menu_active() &&
+                charger_inserted() && battery_level_safe())
+            {
+                long ev = power_stock_charging_screen();
+                if (ev)
+                    return default_event_handler_ex(ev, callback, parameter);
+                return 0;
+            }
             if (!clean_shutdown(sd_type, callback, parameter))
                 return event;
         }
@@ -593,10 +618,18 @@ long default_event_handler_ex(long event, void (*callback)(void *), void *parame
             return event;
         case BUTTON_MULTIMEDIA_VOLUME_UP:
         case BUTTON_MULTIMEDIA_VOLUME_UP|BUTTON_REPEAT:
+#if defined(IPOD_6G) && defined(ASTRAPOD_ROCK_COMPAT) && !defined(SIMULATOR)
+            ghost_volume_trace(GHOST_VOLUME_EVENT, event, event,
+                               global_status.volume);
+#endif
             adjust_volume(1);
             return event;
         case BUTTON_MULTIMEDIA_VOLUME_DOWN:
         case BUTTON_MULTIMEDIA_VOLUME_DOWN|BUTTON_REPEAT:
+#if defined(IPOD_6G) && defined(ASTRAPOD_ROCK_COMPAT) && !defined(SIMULATOR)
+            ghost_volume_trace(GHOST_VOLUME_EVENT, event, event,
+                               global_status.volume);
+#endif
             adjust_volume(-1);
             return event;
         case BUTTON_MULTIMEDIA_REW:

@@ -17,6 +17,9 @@ how much you see.
 A row marked **Cfg** has no menu row in either mode: it is set by a line in a
 theme's `.cfg` file, or one you add to a `.cfg` by hand.
 
+Select on an on/off row, a row with up to four values, or a number with up
+to three, moves it to the next value in place. Any other row opens its list.
+
 Two kinds of row are shown in both modes:
 
 - **the Maintenance actions**, so Update Database is always there for *my new
@@ -37,6 +40,7 @@ Settings
 ├─ Recording Settings          inputs, formats, levels and automatic recording
 ├─ Library                     the browsers, the database, artwork, the viewers,
 │                              and Maintenance
+├─ Theme Settings              native theme and status bar cover tint
 ├─ Appearance                  themes, fonts, colours, scrolling and the menus
 ├─ Battery & Power             brightness, backlight, sleep, disk and charging
 ├─ System                      USB, accessories, language, time, settings
@@ -114,7 +118,7 @@ Settings
 
 | Setting | What it does | Default | |
 |---|---|---|---|
-| Shuffle | Plays the current list in a random order. Changing it reshuffles what is already playing rather than waiting for the next list. | No |  |
+| Shuffle | Off plays the queue in its original order. Songs mixes individual tracks. Albums mixes albums and plays their tracks in disc and track order. Changing this setting reorders the current queue. Repeat All mixes the albums again when the queue wraps. | Off |  |
 | Repeat | What happens at the end of the list: stop, start again, repeat the one track, reshuffle and go again, or loop between two marks you set. | Off |  |
 | Play Selected First | Choosing a track starts from that track rather than from the top of the folder, with the rest of the folder queued behind it. | Yes |  |
 | Anti-Skip Buffer | How much audio is read ahead and held in memory before the disk is allowed to stop. Raise it if playback stutters when the player is jostled. The cost is battery: a bigger buffer means longer reads, but fewer of them. | 5 s | **Adv** |
@@ -124,6 +128,7 @@ Settings
 | Auto-Change Directory | At the end of a folder, move on rather than stopping: to the next folder, or to one picked at random. The In Start Directory choices never leave the folder set with Start Directory in the file browser. Random picks one level at a time: each artist folder has the same chance, then each album in it, so an artist with one album comes up as often as one with twenty. | No |  |
 | Cuesheet Support | Reads .cue files, so an album ripped as one long file still shows track names and can be skipped through. | No | **Adv** |
 | Chapter Marks | Reads the chapter list a file carries inside it, so one long file shows its chapter names, skips between them and marks them on the progress bar. Spoken Word reads them from audiobooks and podcasts only; All reads them from music too, such as a symphony marked by movement. It reads .m4b, .m4a, .mp3, Ogg and Opus files, and lists the first 99 chapters of a longer list. | Spoken Word | **Adv** |
+| Piezo Without Headphones | On, the Classic plays music, video sound and spoken menus through its click wheel beeper when the headphone jack is empty. Plugging in headphones switches the sound back to the jack. Unplugging switches to the beeper without pausing. The beeper runs at full strength except at minimum volume, which mutes it. USB DAC and digital dock playback keep their own outputs. | Off |  |
 | Skip Length | Makes skip jump a fixed amount of time instead of a whole track. For long podcasts and mixes, where a track is an hour. | Skip Track | **Adv** |
 | Spoken Word Skip Length | Skip Length for audiobooks and podcasts alone, so a book can skip 30 seconds while music skips whole tracks. Same as Music uses Skip Length. | Same as Music | **Adv** |
 | Spoken Word Speed | Plays audiobooks and podcasts faster or slower without changing the voice's pitch; music always plays at its own speed. Also in Now Playing's menu while spoken word plays. The first change from 100% restarts the playing track once. | 100% |  |
@@ -166,7 +171,7 @@ Settings
 
 | Setting | What it does | Default | |
 |---|---|---|---|
-| Pause on Unplug | Pauses when whatever is playing is unplugged -- headphones, a USB DAC, a dock or a car -- so the music does not carry on without you or out of the iPod's socket. Pause and Resume carries on when the same one is plugged back in. | Pause and Resume |  |
+| Pause on Unplug | Pauses when whatever is playing is unplugged -- headphones, a USB DAC, a dock or a car -- so the music does not carry on without you or out of the iPod's socket. Pause and Resume carries on when the same one is plugged back in. Piezo Without Headphones takes priority when unplugging the headphone jack. | Pause and Resume |  |
 | Disable resume on startup if phones unplugged | Stops the player resuming at power-on when nothing is plugged in, which otherwise plays into a dock or an empty socket. | No | **Adv** |
 
 ### Playback — Playlists
@@ -195,8 +200,6 @@ Settings
 | Setting | What it does | Default | |
 |---|---|---|---|
 | Default Browser | Which browser the root and the now-playing screen return to: Music, Files or Playlists. | Music |  |
-| Select Action | What a press of Select does on the now-playing screen: go back to the previous screen as Menu does, or to the browser last used, to Music, Album Covers or Files, open the lyrics, the queue or Theme Options, or one of the now-playing menu's other actions. Theme Options says Unavailable when the theme has none. Holding Select always opens the now-playing menu. | Previous Browser | **Adv** |
-| Select + Play Action | What pressing Select and Play together does on the now-playing screen: any of the actions Select offers, or the whole now-playing menu, or nothing. | Lyrics |  |
 | Lyrics lead | Adjusts when the active lyric changes. Positive values show lyrics earlier. | 500 ms |  |
 
 **Appearance** opens `Settings > Appearance > Now Playing Screen`, below.
@@ -273,6 +276,30 @@ Hold Select on the recorder to open its settings.
 | Directory Cache | Keeps the layout of the disk in memory so the file browser does not have to read it each time. Makes browsing much faster and costs a little memory. Takes effect when you leave the setting. | Yes |  |
 | Hotkey | What the hotkey button does in the file browser. | Off | **Adv** |
 
+### Library — Photos
+
+| Setting | What it does | Default | |
+|---|---|---|---|
+| Time Per Slide | Sets the time between pictures. Choose Manual to advance with the wheel. | 3 Seconds | |
+| Music | Off pauses music during the slideshow. Now Playing uses the current queue. On-The-Go reads the queue saved by the stock firmware. | Off | |
+| Repeat | Starts the photo slideshow again after the final picture. | Off | |
+| Shuffle Photos | Shows pictures in random order during a slideshow. | Off | |
+| Transitions | Changes how the next picture appears. Choose None, Cross Fade, Fade To Black, Zoom Out, Wipe Across, Wipe Center, or Random. | Random | |
+| TV Out | Stores the TV Out preference. This firmware displays media on the iPod screen. | Off | |
+| TV Signal | Stores the preferred TV signal format. This firmware displays media on the iPod screen. | PAL | |
+
+### Library — Videos
+
+TV Out and TV Signal are shared with Photos.
+
+| Setting | What it does | Default | |
+|---|---|---|---|
+| TV Screen | Stores the preferred TV aspect ratio. This firmware displays media on the iPod screen. | Standard | |
+| Picture Scaling | Fit shows the whole picture and preserves its aspect ratio. Fill crops the edges to cover the screen and preserves the aspect ratio. Stretch covers the screen by scaling each dimension independently. During playback, press Select to show Picture Scaling and turn the wheel to change the mode. | Fit | |
+| Alternate Audio | Stores the alternate audio preference. The player uses the first supported audio track. | Off | |
+| Captions | Stores the captions preference. The player cannot render closed captions. | Off | |
+| Subtitles | Stores the subtitle preference. The player cannot render subtitle tracks. | Off | |
+
 ### Library — Music
 
 | Setting | What it does | Default | |
@@ -285,7 +312,7 @@ Hold Select on the recorder to open its settings.
 | Sort ▸ Artists By | The order of the artist lists in Music: by name, or most played first. Plays are counted from the albums an artist heads, so an artist who only guests on other albums sorts with the unplayed ones. | Name |  |
 | Sort ▸ Audiobooks By | The order of the books in Audiobooks: by name, or by author and then name, so each author's books sit together. | Name | **Adv** |
 | Sort ▸ Shows By | The order of the shows in Podcasts: by name, or the show with the newest episode first. Newest goes by when an episode's file arrived on the player. | Name | **Adv** |
-| Sort ▸ Ignore The/A/An | Sorts artists and albums as if a leading "The", "A" or "An" were not there, so The Beatles sits among the Bs. The names still show in full. Applies to the Music lists and By First Letter. The carousel has its own. | No |  |
+| Sort ▸ Ignore The/A/An | Sorts artists, albums and the main Songs list as if a leading "The", "A" or "An" were not there, so The Beatles sits among the Bs. The names still show in full. Applies to the Music lists and By First Letter. The carousel has its own. | No |  |
 | Show Year in Album Lists | Shows each album's release year in the Music lists, before or after its name, so a discography reads in order at a glance. The carousel has its own setting. | No |  |
 | Extra Rows ▸ [All Tracks] | Shows the [All Tracks] row at the top of the Music lists above the tracks, which plays everything below it: every track by an artist, in a genre and so on. Off only hides the row: playing or queueing an artist or genre from its context menu still takes every track. | Yes |  |
 | Extra Rows ▸ [Random] | Shows the [Random] row at the top of the Music lists, which opens a random entry of the list, or plays a random track of an album. | Yes |  |
@@ -400,7 +427,7 @@ below the table.
 | Update Database | Finds music added since the last scan. The fix for *my new album isn't showing up*. |
 | Update Index | Makes Album Covers lay out its covers afresh the next time it opens. |
 | Update Art Cache | Fills in thumbnails that are missing, for artwork added to folders already scanned, and redoes those whose image was replaced or deleted. |
-| Rescan Books, Documents & Images | Rebuilds the Books lists and the flat Documents and Images lists. Normally reruns itself after a USB session. |
+| Rescan Books, Documents & Images | Rebuilds the Books lists and the flat Documents, Images and Videos lists. Normally reruns itself after a USB session. |
 | Update Sound Analysis | Measures tracks the sound analysis has not covered, and retries any it could not read. Needs the charger, and holds the player while it runs. |
 | Rebuild Playback Report | Discards the report's saved figures, the track names it resolved and the moved folders it matched, so it reads the log and the database again. For names that still look wrong after a database update. |
 | Rebuild Database | Discards the database and reads every file again, keeping play counts and ratings. Slow. |
@@ -418,6 +445,19 @@ player, or `database_pb.exe --rebuild` for a rebuild. The player restarts
 itself when ejected, to load the new database. **Update Art Cache** and
 **Rebuild Art Cache** have `artcache_pb.exe` beside it, run the same way;
 after new music, run it after `database_pb.exe`.
+
+### Fruit Company — Main Menu
+
+| Setting | What it does | Default | |
+|---|---|---|---|
+| iTunes U | Shows iTunes U on the Fruit Company main menu when the library contains a course. | Yes | |
+
+### Theme Settings
+
+| Setting | What it does | Default | |
+|---|---|---|---|
+| Native theme | Chooses the built-in interface theme: Scrim, Classic, Fruit Company or Fruit Company Ultra. Custom themes in .rockbox/native-themes also appear here. | Scrim | |
+| Status Bar Cover Tint | Uses colours from the playing track’s cover in the status bar. | On |  |
 
 ### Appearance
 
@@ -465,7 +505,6 @@ Separator set above zero.
 | `database art row height` | Row height in the database browser when album or artist art is shown beside rows. A theme-author setting -- it has to match the artwork the theme draws. | 52 px | **Cfg** |
 | Show Icons | Draws an icon beside each row in lists and menus. Turning them off gives the text more room. | Yes |  |
 | Status Bar | Whether the clock and battery strip is drawn, and at which edge. | Top |  |
-| Status Bar Cover Tint | Uses colours from the playing track’s cover in the status bar. | On |  |
 | Animations | Enables animated transitions between screens and pages. | On |  |
 | Scroll Bar ▸ Scroll Bar | Whether a scroll bar is drawn beside lists, and on which side. | Left |  |
 | Scroll Bar ▸ Scroll Bar Width | How wide the scroll bar beside lists is, in pixels. | 6 px | **Adv** |
@@ -573,7 +612,7 @@ Shadow Colour only while there is a shadow to colour.
 | Text Viewer ▸ Reading Orientation | Holds the page sideways, taller than wide, for reading in one hand. Right Hand turns pages with PLAY and MENU, Left Hand with MENU and PLAY. Double-click PLAY on an upright page to turn it, right hand. Sideways, the button at the top leaves, as MENU does upright; hold the one at the bottom to stand the page up again, or double-click it to swap hands. | Upright |  |
 | Text Viewer ▸ Wheel Scrubs | Turning the wheel moves through the book a percent at a time, showing the chapter and percentage it would go to; Select goes there, and any other button stays put. | No |  |
 | Text Viewer ▸ Read Aloud | Reads the text aloud in the synthesised voice, whether or not Speak Aloud is on. Each Page reads the page you turn to, finishing the sentence it ends in; Continuously turns the page itself and carries on, until the last page or until you leave. Select (or PLAY, upright) pauses it and goes on from the same sentence; with the Hold switch on the screen goes dark and it reads on. With Speak Aloud off, opening a book with it on restarts the playing song once, to make room for the voice. | Off |  |
-| Lyrics Viewer ▸ Colour Mode | Whether the lyrics screen follows the theme, inverts it, or uses plain black on white or white on black. | Theme |  |
+| Lyrics Viewer ▸ Colour Mode | Whether the lyrics screen follows the theme, inverts it, or uses plain black on white or white on black. Under Classic and Fruit Company, any mode but Theme also drops the status bar, the progress bar and the blue bar on the current line. | Theme |  |
 | Lyrics Viewer ▸ Alignment | Whether lyric lines are aligned left, centred or right. | Centre |  |
 | Lyrics Viewer ▸ Line Spacing | Extra pixels between lyric lines. | 2 | **Adv** |
 | Lyrics Viewer ▸ Previous Line | How far lines that have already been sung fade back. Lower makes the current line stand out more. | 30% | **Adv** |
@@ -717,8 +756,11 @@ restart, which costs battery life: restart the player afterwards.
 
 | Setting | What it does | Default | |
 |---|---|---|---|
+| Time Zone | Choose a region and city for the clock, alarms and calendar. The player adjusts for daylight saving automatically. Changing the city keeps the same instant on the clock. | UTC | |
+| Follow computer time zone | Use the connected computer's time zone when syncing the clock with HerdRemote. Switch off to keep your chosen city while the clock still syncs. | On | |
 | Sync time from computer | Sets the player's clock from a connected computer running HerdRemote. On by default. Switch off to set the date and time manually. | On | |
 | Time Format | Whether times are shown on a 12- or 24-hour clock. | 12 Hour Clock |  |
+| Time in Title | Shows the time in the status bar in place of the screen's title. The title still shows for two seconds when a screen opens, and for a few seconds after the wheel turns. Changes nothing on a theme whose bar has a clock of its own, such as Scrim. | Off |  |
 
 ### System — Startup/Shutdown
 
@@ -778,6 +820,20 @@ off, and how much space their files take. A log file that reaches 256 KB is
 renamed with `.1` before its extension, replacing the last one, and a new file
 starts; send both when asked for a log. While any log is on, a message at
 startup says so, and how long is left.
+
+---
+
+## Fruit Company
+
+Under the Fruit Company theme, Settings shows the original iPod's rows. Most
+are settings listed above under AstraPod's names; these are Fruit Company's
+own. Quality is in Voice Memos, and shows while a headset with a microphone is
+plugged in.
+
+| Setting | What it does | Default | |
+|---|---|---|---|
+| Quality | Under Fruit Company, the sound of a new Voice Memo. Low records at 22 kHz, half the size; High records at 44.1 kHz. Either way a memo is mono, as the headset has one microphone. | Low |  |
+| Sort By | Under Fruit Company, the order of Extras > Contacts. First lists a contact as "Anna Zimmer", by first name; Last lists "Zimmer, Anna", by last name. Contacts are the vCard (.vcf) files in the Contacts folder of the player's disk, as iTunes syncs them. | First |  |
 
 ---
 

@@ -41,6 +41,7 @@
 #include "screens/system/agents_screen.h"
 #endif
 #include "screens/system/about.h"
+#include "screens/fruit_menu.h"
 #include "version.h"
 #include "time.h"
 #include "screens/playback/wps.h"
@@ -54,7 +55,7 @@ static const struct browse_folder_info config = {ROCKBOX_DIR, SHOW_CFG};
 static int show_info(void);
 /** Manage settings menu **/
 
-static int reset_settings(void)
+int main_menu_reset_settings(void)
 {
     static const char *lines[]={ID2P(LANG_ARE_YOU_SURE), ID2P(LANG_RESET)};
     static const char *yes_lines[]={
@@ -102,7 +103,7 @@ MENUITEM_FUNCTION_W_PARAM(save_sound_item, 0, ID2P(LANG_SAVE_SOUND),
                           write_settings_file, (void*)SETTINGS_SAVE_SOUND,
                           NULL, Icon_NOICON);
 MENUITEM_FUNCTION(reset_settings_item, 0, ID2P(LANG_RESET),
-                  reset_settings, NULL, Icon_NOICON);
+                  main_menu_reset_settings, NULL, Icon_NOICON);
 
 MENUITEM_SETTING(settings_mode_item, &global_settings.settings_mode, NULL);
 
@@ -118,7 +119,7 @@ static int show_credits(void)
     return credits_screen() == SYS_USB_CONNECTED ? MENU_ATTACHED_USB : 0;
 }
 
-static int show_license(void)
+int main_menu_show_license(void)
 {
     struct ui_scene scene = {0};
     ui_scene_open_page(&scene, "license-push");
@@ -336,7 +337,7 @@ static int info_action_callback(int action, struct gui_synclist *lists)
         simplelist_addline(str(LANG_BATTERY_TIME),
         battery_level(), battery_time() / 60, battery_time() % 60);
     else
-        simplelist_setline("Battery n/a"); /* translating worth it? */
+        simplelist_setline(str(LANG_BATTERY_UNAVAILABLE));
 
 /* INFO_BUFFER */
     long kib = audio_buffer_size() >> 10; /* to KiB */
@@ -416,7 +417,14 @@ static int show_info(void)
     if(global_settings.talk_menu)
          info.get_talk = info_speak_item;
     info.action_callback = info_action_callback;
-    return simplelist_show_list(&info) ? MENU_ATTACHED_USB : 0;
+    struct ui_scene scene = {0};
+    ui_scene_open_page(&scene, "system-info-push");
+    bool menu_back = action_set_menu_back(action_menu_back() ||
+                                         fruit_menu_active());
+    bool usb = simplelist_show_list(&info);
+    action_set_menu_back(menu_back);
+    ui_scene_close_modal(&scene, !usb, "system-info-pop");
+    return usb ? MENU_ATTACHED_USB : 0;
 }
 
 
@@ -455,14 +463,21 @@ MENUITEM_FUNCTION(debug_menu_item, MENU_FUNC_CHECK_RETVAL, ID2P(LANG_DEBUG),
 
 MENUITEM_FUNCTION(show_license_item, MENU_FUNC_CHECK_RETVAL,
                   ID2P(LANG_LICENSE),
-                  show_license, NULL, Icon_NOICON);
+                  main_menu_show_license, NULL, Icon_NOICON);
 
 /* The screen reports leaving for the root menu the way simplelist does, as a
  * bool; the menu wants it as MENU_ATTACHED_USB so it unwinds rather than
  * redrawing. */
 static int bg_task_info_item(void)
 {
-    return bg_task_info_screen() ? MENU_ATTACHED_USB : 0;
+    struct ui_scene scene = {0};
+    ui_scene_open_page(&scene, "background-tasks-push");
+    bool menu_back = action_set_menu_back(action_menu_back() ||
+                                         fruit_menu_active());
+    bool usb = bg_task_info_screen();
+    action_set_menu_back(menu_back);
+    ui_scene_close_modal(&scene, !usb, "background-tasks-pop");
+    return usb ? MENU_ATTACHED_USB : 0;
 }
 
 MENUITEM_FUNCTION(bg_task_info, MENU_FUNC_CHECK_RETVAL,
@@ -470,7 +485,7 @@ MENUITEM_FUNCTION(bg_task_info, MENU_FUNC_CHECK_RETVAL,
                   bg_task_info_item, NULL, Icon_NOICON);
 
 #ifdef HAVE_USB_PODLINK
-MENUITEM_RETURNVALUE(agents_item, "Agents", GO_TO_AGENTS, NULL, Icon_NOICON);
+MENUITEM_RETURNVALUE(agents_item, ID2P(LANG_AGENTS), GO_TO_AGENTS, NULL, Icon_NOICON);
 #endif
 
 MAKE_MENU(info_menu, ID2P(LANG_SYSTEM), 0, Icon_System_menu,
@@ -501,7 +516,11 @@ MENUITEM_FUNCTION(settings_search_item, MENU_FUNC_CHECK_RETVAL,
  * unwinds rather than redrawing over the USB screen. */
 static int settings_changed_item_fn(void)
 {
-    return settings_changed_screen() ? MENU_ATTACHED_USB : 0;
+    struct ui_scene scene = {0};
+    ui_scene_open_page(&scene, "changed-settings-push");
+    bool usb = settings_changed_screen();
+    ui_scene_close_modal(&scene, !usb, "changed-settings-pop");
+    return usb ? MENU_ATTACHED_USB : 0;
 }
 
 MENUITEM_FUNCTION(settings_changed_item, MENU_FUNC_CHECK_RETVAL,

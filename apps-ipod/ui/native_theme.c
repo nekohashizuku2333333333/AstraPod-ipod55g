@@ -12,39 +12,39 @@
 
 static const struct {
     const char *key;
-    uint32_t scrim, light;
+    uint32_t scrim;
     struct ui_theme_dynamic palette;
 } colors[UI_COLOR_COUNT] = {
-    [UI_COLOR_BACKGROUND]         = { "background",         0x000000, 0xf6f5f2, {UI_PALETTE_DOMINANT, 0, 15} },
-    [UI_COLOR_FOREGROUND]         = { "foreground",         0xffffff, 0x181818, {0} },
-    [UI_COLOR_MUTED]              = { "muted",              0xbdbdbd, 0x505050, {UI_PALETTE_VIVID, 85, 100} },
-    [UI_COLOR_ACCENT]             = { "accent",             0xffffff, 0x12588e, {UI_PALETTE_VIVID, 60, 100} },
-    [UI_COLOR_SELECTION]          = { "selection",          0xffffff, 0x12588e, {UI_PALETTE_VIVID, 60, 100} },
-    [UI_COLOR_SELECTED_SECONDARY] = { "selected_secondary", 0xd6d6d6, 0x505050, {0} },
-    [UI_COLOR_SELECTED_TEXT]      = { "selected_text",      0xffffff, 0x181818, {0} },
-    [UI_COLOR_SEPARATOR]          = { "separator",          0x333333, 0xc7c5bf, {0} },
-    [UI_COLOR_DIM]                = { "dim",                0x000000, 0x000000, {0} },
-    [UI_COLOR_STATUS_BG]          = { "status_bg",          0xcecece, 0xdddcd7, {0} },
-    [UI_COLOR_STATUS_FG]          = { "status_fg",          0x000000, 0x181818, {0} },
-    [UI_COLOR_MODAL_BG]           = { "modal_bg",           0x101010, 0xffffff, {0} },
-    [UI_COLOR_MODAL_FG]           = { "modal_fg",           0xffffff, 0x181818, {0} },
-    [UI_COLOR_MODAL_BORDER]       = { "modal_border",       0x636563, 0x73706c, {0} },
-    [UI_COLOR_MODAL_ACCENT]       = { "modal_accent",       0xd6d3d6, 0x12588e, {0} },
-    [UI_COLOR_MODAL_SELECTED_TEXT] = { "modal_selected_text", 0x101010, 0xffffff, {0} },
-    [UI_COLOR_MODAL_SHADOW]       = { "modal_shadow",       0x000000, 0x73706c, {0} },
-    [UI_COLOR_WPS_BG]             = { "wps_bg",             0x000000, 0xf6f5f2, {0} },
-    [UI_COLOR_WPS_FG]             = { "wps_fg",             0xffffff, 0x181818, {0} },
-    [UI_COLOR_WPS_MUTED]          = { "wps_muted",          0x333333, 0x505050, {0} },
-    [UI_COLOR_WPS_ACCENT]         = { "wps_accent",         0xffffff, 0x12588e, {UI_PALETTE_VIVID, 60, 100} },
-    [UI_COLOR_WPS_METER]          = { "wps_meter",          0xffffff, 0x181818, {0} },
-    [UI_COLOR_WPS_PANEL]          = { "wps_panel",          0x000000, 0xdddcd7, {UI_PALETTE_DOMINANT, 0, 30} },
-    [UI_COLOR_LIST_TINT]          = { "list_tint",          0x000000, 0xdddcd7, {UI_PALETTE_DOMINANT, 0, 40} },
-    [UI_COLOR_HANDOFF_BG]          = { "handoff_bg",         0x000000, 0xf6f5f2, {0} },
-    [UI_COLOR_HANDOFF_FG]          = { "handoff_fg",         0xffffff, 0x181818, {0} },
-    [UI_COLOR_HANDOFF_MUTED]       = { "handoff_muted",      0x999999, 0x505050, {0} },
-    [UI_COLOR_HANDOFF_UNSELECTED_TEXT] = { "handoff_unselected_text", 0xcccccc, 0x181818, {0} },
-    [UI_COLOR_HANDOFF_SELECTED_TEXT]   = { "handoff_selected_text",   0x000000, 0xffffff, {0} },
-    [UI_COLOR_HANDOFF_COVER_PLACEHOLDER] = { "handoff_cover_placeholder", 0x181818, 0xdddcd7, {0} },
+    [UI_COLOR_BACKGROUND]         = { "background",         0x000000, {UI_PALETTE_DOMINANT, 0, 15} },
+    [UI_COLOR_FOREGROUND]         = { "foreground",         0xffffff, {0} },
+    [UI_COLOR_MUTED]              = { "muted",              0xbdbdbd, {UI_PALETTE_VIVID, 85, 100} },
+    [UI_COLOR_ACCENT]             = { "accent",             0xffffff, {UI_PALETTE_VIVID, 60, 100} },
+    [UI_COLOR_SELECTION]          = { "selection",          0xffffff, {UI_PALETTE_VIVID, 60, 100} },
+    [UI_COLOR_SELECTED_SECONDARY] = { "selected_secondary", 0xd6d6d6, {0} },
+    [UI_COLOR_SELECTED_TEXT]      = { "selected_text",      0xffffff, {0} },
+    [UI_COLOR_SEPARATOR]          = { "separator",          0x333333, {0} },
+    [UI_COLOR_DIM]                = { "dim",                0x000000, {0} },
+    [UI_COLOR_STATUS_BG]          = { "status_bg",          0xcecece, {0} },
+    [UI_COLOR_STATUS_FG]          = { "status_fg",          0x000000, {0} },
+    [UI_COLOR_MODAL_BG]           = { "modal_bg",           0x101010, {0} },
+    [UI_COLOR_MODAL_FG]           = { "modal_fg",           0xffffff, {0} },
+    [UI_COLOR_MODAL_BORDER]       = { "modal_border",       0x636563, {0} },
+    [UI_COLOR_MODAL_ACCENT]       = { "modal_accent",       0xd6d3d6, {0} },
+    [UI_COLOR_MODAL_SELECTED_TEXT] = { "modal_selected_text", 0x101010, {0} },
+    [UI_COLOR_MODAL_SHADOW]       = { "modal_shadow",       0x000000, {0} },
+    [UI_COLOR_WPS_BG]             = { "wps_bg",             0x000000, {0} },
+    [UI_COLOR_WPS_FG]             = { "wps_fg",             0xffffff, {0} },
+    [UI_COLOR_WPS_MUTED]          = { "wps_muted",          0x333333, {0} },
+    [UI_COLOR_WPS_ACCENT]         = { "wps_accent",         0xffffff, {UI_PALETTE_VIVID, 60, 100} },
+    [UI_COLOR_WPS_METER]          = { "wps_meter",          0xffffff, {0} },
+    [UI_COLOR_WPS_PANEL]          = { "wps_panel",          0x000000, {UI_PALETTE_DOMINANT, 0, 30} },
+    [UI_COLOR_LIST_TINT]          = { "list_tint",          0x000000, {UI_PALETTE_DOMINANT, 0, 40} },
+    [UI_COLOR_HANDOFF_BG]          = { "handoff_bg",         0x000000, {0} },
+    [UI_COLOR_HANDOFF_FG]          = { "handoff_fg",         0xffffff, {0} },
+    [UI_COLOR_HANDOFF_MUTED]       = { "handoff_muted",      0x999999, {0} },
+    [UI_COLOR_HANDOFF_UNSELECTED_TEXT] = { "handoff_unselected_text", 0xcccccc, {0} },
+    [UI_COLOR_HANDOFF_SELECTED_TEXT]   = { "handoff_selected_text",   0x000000, {0} },
+    [UI_COLOR_HANDOFF_COVER_PLACEHOLDER] = { "handoff_cover_placeholder", 0x181818, {0} },
 };
 
 static const struct {
@@ -64,6 +64,10 @@ static const struct {
     [UI_FONT_LYRICS_BACKGROUND] = { "lyrics_background", "14-noto-sans" },
     [UI_FONT_PANEL]     = { "panel",     "14-noto-sans" },
     [UI_FONT_STATUS_TITLE] = { "status_title", "18-noto-sans-bold" },
+    [UI_FONT_PANE_TITLE] = { "pane_title", "18-noto-sans-bold" },
+    [UI_FONT_PANE_TEXT] = { "pane_text", "14-noto-sans" },
+    [UI_FONT_LIST_VALUE] = { "list_value", "18-noto-sans" },
+    [UI_FONT_WPS_TIME]  = { "wps_time",  "12-noto-sans" },
 };
 
 static const struct {
@@ -171,8 +175,9 @@ static const struct {
 };
 
 static const char *const builtin_names[UI_THEME_BUILTIN_COUNT] = {
-    [UI_THEME_SCRIM] = "scrim", [UI_THEME_LIGHT] = "light",
-    [UI_THEME_CLASSIC] = "classic", [UI_THEME_PLASTIC] = "plastic",
+    [UI_THEME_SCRIM] = "scrim",
+    [UI_THEME_CLASSIC] = "classic", [UI_THEME_FRUIT_COMPANY] = "fruit-company",
+    [UI_THEME_FRUIT_COMPANY_ULTRA] = "fruit-company-ultra",
 };
 
 static const struct {
@@ -188,13 +193,21 @@ static const struct {
     [UI_STYLE_WPS_LAYOUT]   = { "wps_layout",   (const char *const[]){ "cover", "classic", NULL } },
     [UI_STYLE_SCROLLBAR]    = { "scrollbar",    (const char *const[]){ "plain", "classic", NULL } },
     [UI_STYLE_ART]          = { "art",          (const char *const[]){ "none", "plastic", NULL } },
+    [UI_STYLE_MENU_PANE]    = { "menu_pane",    (const char *const[]){ "none", "split", NULL } },
+    [UI_STYLE_LIST_SCROLL]  = { "list_scroll",  (const char *const[]){ "glide", "snap", NULL } },
+    [UI_STYLE_LIST_ROWS]    = { "list_rows",    (const char *const[]){ "pitch", "fill", NULL } },
+    [UI_STYLE_MENU_TREE]    = { "menu_tree",    (const char *const[]){ "astrapod", "stock", NULL } },
+    [UI_STYLE_QUICK_SCREEN] = { "quick_screen", (const char *const[]){ "tiles", "hud", NULL } },
+    [UI_STYLE_LYRICS]       = { "lyrics",       (const char *const[]){ "full", "classic", NULL } },
+    [UI_STYLE_DIALOG]       = { "dialog",       (const char *const[]){ "flat", "classic", NULL } },
+    [UI_STYLE_MOTION]       = { "motion",       (const char *const[]){ "standard", "ultra", NULL } },
 };
 
 static const char *const gradients[UI_GRADIENT_COUNT] = {
     [UI_GRADIENT_SELECTION] = "selection", [UI_GRADIENT_STATUS] = "status",
     [UI_GRADIENT_PROGRESS] = "progress",
     [UI_GRADIENT_PROGRESS_TRACK] = "progress_track",
-    [UI_GRADIENT_SCROLLBAR] = "scrollbar",
+    [UI_GRADIENT_SCROLLBAR] = "scrollbar", [UI_GRADIENT_LYRICS] = "lyrics",
 };
 
 static const char *const motions[UI_MOTION_COUNT] = {
@@ -209,7 +222,7 @@ static const char *const easings[] = {
     [UI_EASE_LINEAR] = "linear", NULL
 };
 
-/* Classic: the look of the stock iPod Classic firmware, on Light's base. */
+/* Classic: the look of the stock iPod Classic firmware. */
 static void classic(struct ui_theme *theme)
 {
     static const struct { uint8_t role; uint32_t rgb; } color_set[] = {
@@ -228,16 +241,20 @@ static void classic(struct ui_theme *theme)
         { UI_COLOR_WPS_METER, 0x0071d6 }, { UI_COLOR_WPS_PANEL, 0xffffff },
         { UI_COLOR_HANDOFF_BG, 0xffffff }, { UI_COLOR_HANDOFF_FG, 0x000000 },
         { UI_COLOR_HANDOFF_COVER_PLACEHOLDER, 0xdedfde },
+        { UI_COLOR_MODAL_SHADOW, 0x73706c },
+        { UI_COLOR_HANDOFF_MUTED, 0x505050 },
+        { UI_COLOR_HANDOFF_UNSELECTED_TEXT, 0x181818 },
+        { UI_COLOR_HANDOFF_SELECTED_TEXT, 0xffffff },
     };
     static const struct { uint8_t role; uint16_t value; } metric_set[] = {
         { UI_METRIC_ROW_HEIGHT, 24 }, { UI_METRIC_LIST_X, 0 },
         { UI_METRIC_LIST_Y, 20 }, { UI_METRIC_LIST_BOTTOM, 0 },
         { UI_METRIC_LIST_TEXT_PADDING, 5 }, { UI_METRIC_LIST_RIGHT_PADDING, 0 },
         { UI_METRIC_LIST_ICON_MARGIN, 0 }, { UI_METRIC_LIST_ICON_GAP, 0 },
-        { UI_METRIC_LIST_TEXT_HEIGHT, 20 }, { UI_METRIC_LIST_ACCESSORY_GAP, 2 },
+        { UI_METRIC_LIST_TEXT_HEIGHT, 21 }, { UI_METRIC_LIST_ACCESSORY_GAP, 2 },
         { UI_METRIC_LIST_SELECTION_WIDTH, 0 },
         { UI_METRIC_STATUS_HEIGHT, 20 }, { UI_METRIC_STATUS_PAD_LEFT, 6 },
-        { UI_METRIC_STATUS_PAD_RIGHT, 7 }, { UI_METRIC_STATUS_TEXT_Y, 2 },
+        { UI_METRIC_STATUS_PAD_RIGHT, 7 }, { UI_METRIC_STATUS_TEXT_Y, 3 },
         { UI_METRIC_STATUS_TITLE_HEIGHT, 18 }, { UI_METRIC_STATUS_ICON_Y, 0 },
         { UI_METRIC_STATUS_ICON_SIZE, 20 },
         { UI_METRIC_MODAL_BORDER_WIDTH, 1 },
@@ -246,16 +263,26 @@ static void classic(struct ui_theme *theme)
     };
     for (size_t i = 0; i < ARRAY_COUNT(color_set); i++)
         theme->color[color_set[i].role] = color_set[i].rgb;
+    memset(theme->dynamic, 0, sizeof(theme->dynamic));
+    for (size_t i = 0; i < ARRAY_COUNT(backgrounds); i++)
+        theme->background[i] = UI_BG_SOLID;
     for (size_t i = 0; i < ARRAY_COUNT(metric_set); i++)
         theme->metric[metric_set[i].role] = metric_set[i].value;
-    strcpy(theme->font[UI_FONT_LIST], "18-noto-sans-bold");
-    strcpy(theme->font[UI_FONT_STATUS], "14-noto-sans");
-    strcpy(theme->font[UI_FONT_STATUS_TITLE], "14-noto-sans");
+    strcpy(theme->font[UI_FONT_LIST], "16-helvetica-bold");
+    strcpy(theme->font[UI_FONT_TITLE], "17-helvetica-bold");
+    strcpy(theme->font[UI_FONT_BODY], "13-helvetica");
+    strcpy(theme->font[UI_FONT_STATUS], "13-helvetica-bold");
+    strcpy(theme->font[UI_FONT_STATUS_TITLE], "13-helvetica-bold");
     theme->gradient[UI_GRADIENT_SELECTION] = (struct ui_theme_gradient){
         .color = { 0x96c5da, 0x09a4e1, 0x0065d3, 0x004386 }, .stops = 4 };
     theme->gradient[UI_GRADIENT_STATUS] = (struct ui_theme_gradient){
         .color = { 0xfcfcfc, 0xf8f8f8, 0x9f9e9e, 0x5b5b5b }, .stops = 4 };
-    strcpy(theme->font[UI_FONT_WPS_TITLE], "18-noto-sans-bold");
+    strcpy(theme->font[UI_FONT_WPS_TITLE], "17-helvetica-bold");
+    strcpy(theme->font[UI_FONT_WPS_META], "13-helvetica-bold");
+    strcpy(theme->font[UI_FONT_PANE_TITLE], "17-helvetica-bold-pane");
+    strcpy(theme->font[UI_FONT_PANE_TEXT], "13-helvetica-bold");
+    strcpy(theme->font[UI_FONT_LIST_VALUE], "14-helvetica-bold-value");
+    strcpy(theme->font[UI_FONT_WPS_TIME], "14-helvetica-bold");
     theme->gradient[UI_GRADIENT_PROGRESS] = (struct ui_theme_gradient){
         .color = { 0x6483f0, 0x6789f2, 0x56aeff, 0x4e8fce }, .stops = 4 };
     theme->gradient[UI_GRADIENT_PROGRESS_TRACK] = (struct ui_theme_gradient){
@@ -274,68 +301,72 @@ static void classic(struct ui_theme *theme)
     theme->easing = UI_EASE_QUAD;
     theme->style[UI_STYLE_WPS_LAYOUT] = UI_WPS_LAYOUT_CLASSIC;
     theme->style[UI_STYLE_SCROLLBAR] = UI_SCROLLBAR_CLASSIC;
+    theme->style[UI_STYLE_MENU_PANE] = UI_MENU_PANE_SPLIT;
+    theme->style[UI_STYLE_LIST_ROWS] = UI_LIST_ROWS_FILL;
+    theme->style[UI_STYLE_QUICK_SCREEN] = UI_QUICK_SCREEN_HUD;
+    /* Lyrics read as a list: its 24-pixel rows in the list's own font, the
+     * current line in the selection bar, on white shading to grey-blue. */
+    theme->style[UI_STYLE_LYRICS] = UI_LYRICS_CLASSIC;
+    strcpy(theme->font[UI_FONT_LYRICS], "16-helvetica-bold");
+    strcpy(theme->font[UI_FONT_LYRICS_FOCUS], "16-helvetica-bold");
+    strcpy(theme->font[UI_FONT_LYRICS_BACKGROUND], "13-helvetica-bold");
+    theme->gradient[UI_GRADIENT_LYRICS] = (struct ui_theme_gradient){
+        .color = { 0xffffff, 0xd8dfe9 }, .stops = 2 };
+    theme->style[UI_STYLE_DIALOG] = UI_DIALOG_CLASSIC;
 }
 
-/* Apple's own bars take over the gradients they replace. */
+/* Stock's selection bar is a colour gradient, not a bitmap: its rows take
+ * over the gradient the theme sets. Its other bars are bitmaps
+ * (theme_art.h). */
 static void plastic_columns(struct ui_theme *theme)
 {
-    static const struct {
-        uint8_t role, rows;
-        const uint32_t *column;
-    } column_set[] = {
-        { UI_GRADIENT_STATUS, ARRAY_COUNT(plastic_status), plastic_status },
-        { UI_GRADIENT_SELECTION, ARRAY_COUNT(plastic_selection),
-          plastic_selection },
-        { UI_GRADIENT_PROGRESS, ARRAY_COUNT(plastic_progress),
-          plastic_progress },
-        { UI_GRADIENT_PROGRESS_TRACK, ARRAY_COUNT(plastic_progress_track),
-          plastic_progress_track },
-    };
-    for (size_t i = 0; i < ARRAY_COUNT(column_set); i++)
-    {
-        struct ui_theme_gradient *gradient =
-            &theme->gradient[column_set[i].role];
-        const uint32_t *column = column_set[i].column;
-        int last = column_set[i].rows - 1;
-        *gradient = (struct ui_theme_gradient){
-            .color = { column[0], column[1], column[last - 1], column[last] },
-            .stops = 4, .nrows = column_set[i].rows, .rows = column };
-    }
+    const int last = ARRAY_COUNT(plastic_selection) - 1;
+    theme->gradient[UI_GRADIENT_SELECTION] = (struct ui_theme_gradient){
+        .color = { plastic_selection[0], plastic_selection[1],
+                   plastic_selection[last - 1], plastic_selection[last] },
+        .stops = 4, .nrows = last + 1, .rows = plastic_selection };
 }
 
-/* Plastic: Classic drawn with Apple's own bitmaps. */
+/* The stock firmware's own bitmaps, which Classic draws with. */
 static void plastic(struct ui_theme *theme)
 {
     theme->style[UI_STYLE_ART] = UI_ART_PLASTIC;
     theme->metric[UI_METRIC_STATUS_PAD_RIGHT] = 5;
-    theme->metric[UI_METRIC_STATUS_ICON_GAP] = 6;
+    theme->metric[UI_METRIC_STATUS_ICON_GAP] = 5;
     plastic_columns(theme);
 }
 
 void ui_theme_builtin(struct ui_theme *theme, enum ui_theme_builtin_id id)
 {
-    bool light = id != UI_THEME_SCRIM;
     memset(theme, 0, sizeof(*theme));
     for (size_t i = 0; i < ARRAY_COUNT(colors); i++)
     {
-        theme->color[i] = light ? colors[i].light : colors[i].scrim;
-        if (!light)
-            theme->dynamic[i] = colors[i].palette;
+        theme->color[i] = colors[i].scrim;
+        theme->dynamic[i] = colors[i].palette;
     }
     for (size_t i = 0; i < ARRAY_COUNT(fonts); i++)
         strcpy(theme->font[i], fonts[i].name);
     for (size_t i = 0; i < ARRAY_COUNT(metrics); i++)
         theme->metric[i] = metrics[i].value;
     for (size_t i = 0; i < ARRAY_COUNT(backgrounds); i++)
-        theme->background[i] = light ? UI_BG_SOLID : backgrounds[i].scrim;
+        theme->background[i] = backgrounds[i].scrim;
     theme->background[UI_BG_STATUS] = UI_BG_COVER_TINT;
     theme->motion_scale = UI_THEME_MOTION_ONE;
     for (size_t i = 0; i < UI_MOTION_COUNT; i++)
         theme->motion[i] = UI_MOTION_DEFAULT;
-    if (id == UI_THEME_CLASSIC || id == UI_THEME_PLASTIC)
+    bool fruit = id == UI_THEME_FRUIT_COMPANY ||
+                 id == UI_THEME_FRUIT_COMPANY_ULTRA;
+    if (id == UI_THEME_CLASSIC || fruit)
+    {
         classic(theme);
-    if (id == UI_THEME_PLASTIC)
         plastic(theme);
+    }
+    /* Classic's look, with the stock firmware's menus */
+    if (fruit)
+        theme->style[UI_STYLE_MENU_TREE] = UI_MENU_TREE_STOCK;
+    /* Fruit Company's still frames, with richer motion between them */
+    if (id == UI_THEME_FRUIT_COMPANY_ULTRA)
+        theme->style[UI_STYLE_MOTION] = UI_MOTION_ULTRA;
 }
 
 const char *ui_theme_builtin_name(enum ui_theme_builtin_id id)
@@ -368,7 +399,24 @@ uint32_t ui_theme_gradient_at(const struct ui_theme_gradient *gradient,
             return gradient->rows[last];
         if (height == 3 || last < 3)
             return gradient->rows[y < last ? y : last];
-        return gradient->rows[1 + (y - 1) * (last - 2) / (height - 3)];
+        /* A bar no taller than the table keeps both ends of its inner rows;
+         * a taller one samples each row's centre and blends, as stock
+         * stretches its bar */
+        if (height <= gradient->nrows)
+            return gradient->rows[1 + (y - 1) * (last - 2) / (height - 3)];
+        int inner = last - 1;
+        int pos = (2 * (y - 1) + 1) * inner * 256 / (2 * (height - 2)) - 128;
+        if (pos < 0)
+            pos = 0;
+        int i = pos >> 8;
+        if (i >= inner - 1)
+            return gradient->rows[last - 1];
+        uint32_t a = gradient->rows[1 + i], b = gradient->rows[2 + i], out = 0;
+        unsigned f = pos & 255;
+        for (int shift = 0; shift <= 16; shift += 8)
+            out |= ((((a >> shift) & 255) * (256 - f) +
+                     ((b >> shift) & 255) * f) >> 8) << shift;
+        return out;
     }
     int first = 0, last = height - 1;
     if (gradient->stops == 4 && height >= 3)

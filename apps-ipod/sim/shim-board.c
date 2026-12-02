@@ -14,6 +14,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <SDL.h>
 #include "system.h"
 #include "adc.h"
@@ -68,6 +69,12 @@ bool mikey_supported(void)
 {
     return true;
 }
+
+/* No jack either: PODBOX_SIM_MIC stands for a headset in it. */
+bool mikey_mic_present(void)
+{
+    return getenv("PODBOX_SIM_MIC") != NULL;
+}
 #endif
 
 #ifdef HAVE_COMPOSITE_VIDEO_OUT
@@ -106,6 +113,12 @@ void piezo_button_beep(bool beep, bool force)
 {
     (void)beep;
     (void)force;
+}
+
+void piezo_play(unsigned int frequency, unsigned int duration)
+{
+    (void)frequency;
+    (void)duration;
 }
 
 /* main.c's storage-failure screen. Defined per target under firmware/target/,

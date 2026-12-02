@@ -37,6 +37,8 @@ database/libfile.c
 database/db_summary.c
 database/sound_index.c
 database/sound_mix.c
+database/genius_model.c
+database/genius_mixes.c
 database/sound_mood.c
 database/sound_cal.c
 playlist/mood_screen.c
@@ -50,6 +52,7 @@ metadata/book_resume.c
 metadata/listen_stats.c
 screens/browse/browser_db.c
 screens/browse/album_charts.c
+screens/browse/genius_screen.c
 screens/browse/featured_artists.c
 screens/browse/listen_progress.c
 screens/browse/book_shelf.c
@@ -57,7 +60,9 @@ screens/browse/ebook_shelf.c
 #endif
 
 playlist/catalog.c
+playlist/fruit_otg.c
 playlist/playlist.c
+playlist/album_shuffle.c
 playlist/viewer.c
 
 metadata/chapters.c
@@ -71,8 +76,10 @@ metadata/tag_trim.c
 metadata/albumart.c
 metadata/itunes_art.c
 metadata/art_cache.c
+metadata/video_art.c
 metadata/art_name.c
 #endif
+metadata/photo_thumbs.c
 
 /* -- the interface, by altitude --------------------------------------- */
 
@@ -80,6 +87,7 @@ draw/bmp.c
 draw/card_paint.c
 draw/card_row.c
 draw/card_text.c
+draw/gloss.c
 draw/icon.c
 draw/icon_bitmaps.c
 draw/img_filter.c
@@ -113,26 +121,42 @@ widgets/dialog_prose.c
 widgets/edit_line.c
 widgets/keyboard.c
 widgets/list.c
+widgets/list_hwscroll.c
+widgets/list_quickscroll.c
 widgets/list_render.c
 widgets/list_select.c
 widgets/menu.c
+widgets/row_glyphs.c
 ui/animation.c
 ui/pace.c
+ui/hwscroll.c
 ui/native_chrome.c
+ui/menu_pane.c
 ui/native_theme.c
 ui/native_theme_runtime.c
-ui/plastic_art.c
 ui/theme_art.c
+ui/stock_art.c
+ui/stock_art_table.c
 ui/native_wps.c
 ui/perf.c
+ui/motion_schedule.c
 ui/retained.c
 ui/scene.c
 ui/sheet.c
+ui/ultra.c
+widgets/list_ultra.c
+ui/ultra_pane.c
+ui/ultra_scene.c
+screens/covers/ultra_flow.c
+ui/ultra_sheet.c
+ui/ultra_wps.c
+screens/system/usb_ultra.c
 widgets/option_select.c
 widgets/rating_dialog.c
 #ifdef HAVE_RECORDING
 audio/enc_config.c
 audio/pcm_record.c
+audio/voice_memo_filter.c
 screens/recording.c
 screens/settings/recording_settings.c
 #endif
@@ -163,14 +187,17 @@ widgets/mask_select.c
 
 screens/browse/browser.c
 screens/browse/browser_disk.c
+screens/browse/app_list.c
 #ifdef ASTRAPOD_ROCK_COMPAT
 plugins/rock_browser.c
 plugins/rock_files.c
 plugins/rock_runtime.c
+plugins/app_tray.c
 plugins/rock_execution.c
 plugins/rock_large_stack.c
 #ifdef HAVE_HW_H264
 plugins/rock_h264.c
+plugins/video_stock_osd.c
 #endif
 plugins/rock_stream.c
 plugins/rock_podlink.c
@@ -201,8 +228,27 @@ sim/rock_host.c
 #endif
 #endif
 screens/browse/browser_flat.c
+screens/browse/stock_videos.c
+screens/browse/stock_photos.c
+screens/extras/extras_alarm_ring.c
+screens/extras/extras_alarms.c
+screens/extras/extras_bar.c
+screens/extras/extras_calendars.c
+screens/extras/calendar_ics.c
+screens/extras/extras_clock.c
+screens/extras/extras_contacts.c
+screens/extras/extras_font.c
+screens/extras/extras_ical.c
+screens/extras/extras_notes.c
+screens/extras/extras_picker.c
+screens/extras/extras_screen_lock.c
+screens/extras/extras_stopwatch.c
+screens/extras/extras_store.c
+screens/extras/extras_vcard.c
 screens/context_menu.c
 screens/system/about.c
+screens/system/fruit_about.c
+screens/system/power_stock.c
 screens/system/art_health.c
 screens/system/art_check.c
 screens/system/bg_task_info.c
@@ -213,6 +259,7 @@ screens/system/podlink_media.c
 screens/system/podlink_library.c
 screens/system/podlink_screen_ui.c
 screens/system/agents_screen.c
+screens/system/agents_background.c
 screens/playback/cider.c
 screens/playback/cider_model.c
 screens/playback/cider_store.c
@@ -237,7 +284,10 @@ screens/system/lcd_te_debug.c
 #endif
 files/file_ops.c
 files/file_index.c
+files/stock_db.c
+files/photo_folders.c
 files/book_index.c
+files/video_index.c
 files/zip_member.c
 files/filetypes.c
 files/path_list.c
@@ -251,6 +301,7 @@ screens/system/time_set.c
 screens/playback/sound_props.c
 screens/playback/track_info.c
 screens/playback/wps.c
+screens/playback/stock_wps.c
 
 #ifdef ROCKBOX_HAS_LOGF
 screens/system/log_viewer.c
@@ -260,6 +311,7 @@ screens/playback/quick_screen.c
 #endif
 #ifndef USB_NONE
 screens/system/usb_screen.c
+screens/system/usb_stock.c
 #endif
 
 /* Core-linked "Album covers" screen, ported from the pictureflow plugin.
@@ -269,6 +321,7 @@ screens/system/usb_screen.c
 screens/covers/album_covers.c
 screens/covers/artist_portraits.c
 screens/covers/carousel.c
+screens/covers/reflection.c
 screens/covers/panel_perf.c
 screens/covers/panel_cache.c
 #endif
@@ -331,6 +384,10 @@ screens/settings/eq_editor.c
 screens/settings/eq_curve.c
 screens/main_menu.c
 screens/main_menu_config.c
+screens/fruit_menu.c
+#if defined(HAVE_RECORDING) && defined(HAVE_MIKEY_REMOTE)
+screens/voice_memos.c
+#endif
 screens/context_menu_config.c
 screens/music_menu_config.c
 screens/settings/common_settings.c
@@ -367,6 +424,7 @@ viewers/text_reel.c
 viewers/lyric_viewer/lyrics.c
 viewers/lyric_viewer/lyric_viewer.c
 viewers/lyric_viewer/lyrics_motion.c
+viewers/lyric_viewer/lyrics_chrome.c
 
 /* Streaming text-extraction engine behind the core-linked text viewer. Turns
  * plain/markdown/html/rtf/fb2/epub/docx/pdf into a stream of UTF-8. Platform
@@ -426,6 +484,7 @@ viewers/image_viewer/decoders/ppm_decoder.c
 #endif
 
 ui/frame.c
+ui/idle.c
 ui/statusbar.c
 #if defined(HAVE_LCD_COLOR) && defined(HAVE_ALBUMART)
 metadata/album_palette.c
@@ -478,6 +537,10 @@ system/bg_task.c
 system/library_files.c
 system/debug_log.c
 system/battery_log.c
+#if defined(IPOD_6G) && !defined(SIMULATOR)
+system/battery_calibration.c
+system/battery_calibration_model.c
+#endif
 #ifdef HAVE_USBSTACK
 system/usb_log_file.c
 #endif
@@ -491,6 +554,11 @@ system/podlink_shell_lcd.c
 #endif
 #endif
 system/format_time.c
+system/scrobble_log.c
+system/time_zone.c
+system/time_zone_catalog.c
+system/time_zone_rule.c
+screens/settings/time_zone_picker.c
 system/shutdown.c
 system/output_pause.c
 system/strutil.c
@@ -526,7 +594,21 @@ iap/iap-library.c
 #ifdef SIMULATOR
 sim/shim-board.c
 sim/shim-buffer.c
+sim/shim-cider.c
+screens/playback/cider_model.c
+screens/playback/cider_store.c
+screens/covers/cider_covers.c
 sim/shim-dircache.c
 sim/shim-fs.c
+sim/shim-glyphs.c
+sim/shim-hwscroll.c
+#ifdef PODBOX_POWER_PROBE
+sim/power-probe.c
+#endif
 sim/shim-usb.c
+/* Not a shim: tools/tests/row_glyphs_test.py's menu-row dump. */
+sim/menu-dump.c
+#ifdef PODBOX_MOTION_PROBE
+sim/motion-probe.c
+#endif
 #endif

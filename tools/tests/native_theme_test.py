@@ -47,45 +47,40 @@ static void reject(struct ui_theme *theme, const char *buffer, size_t length)
 
 static void check_builtins(void)
 {
-    struct ui_theme dark, light;
-    ui_theme_builtin(&dark, false);
-    ui_theme_builtin(&light, true);
-    assert(dark.color[UI_COLOR_BACKGROUND] == 0);
-    assert(dark.color[UI_COLOR_FOREGROUND] == 0xffffff);
-    assert(dark.color[UI_COLOR_MUTED] == 0xbdbdbd);
-    assert(dark.color[UI_COLOR_STATUS_BG] == 0xcecece);
-    assert(dark.color[UI_COLOR_STATUS_FG] == 0);
-    assert(dark.metric[UI_METRIC_ROW_HEIGHT] == 30);
-    assert(dark.metric[UI_METRIC_LIST_X] == 10);
-    assert(dark.metric[UI_METRIC_LIST_Y] == 46);
-    assert(dark.metric[UI_METRIC_LIST_BOTTOM] == 10);
-    assert(dark.metric[UI_METRIC_STATUS_HEIGHT] == 35);
-    assert(dark.metric[UI_METRIC_STATUS_TEXT_Y] == 8);
-    assert(dark.metric[UI_METRIC_STATUS_ICON_Y] == 5);
-    assert(!strcmp(dark.font[UI_FONT_LIST], "18-noto-sans"));
-    assert(!strcmp(dark.font[UI_FONT_TITLE], "18-noto-sans-bold"));
-    assert(!strcmp(dark.font[UI_FONT_ICON], "24x24-icons"));
-    assert(dark.background[UI_BG_LIST] == UI_BG_BLURRED_COVER);
-    assert(dark.background[UI_BG_WPS] == UI_BG_COVER_SCRIM);
-    assert(dark.background[UI_BG_HANDOFF] == UI_BG_COVER_SCRIM);
-    assert(dark.background[UI_BG_STATUS] == UI_BG_COVER_TINT);
-    assert(dark.color[UI_COLOR_HANDOFF_MUTED] == 0x999999);
-    assert(dark.metric[UI_METRIC_HANDOFF_COVER_SIZE] == 96);
-    assert(dark.metric[UI_METRIC_SPLASH_PROGRESS_GAP] == 4);
-    assert(light.background[UI_BG_LIST] == UI_BG_SOLID);
-    assert(light.background[UI_BG_WPS] == UI_BG_SOLID);
-    assert(light.background[UI_BG_STATUS] == UI_BG_COVER_TINT);
-    assert(light.color[UI_COLOR_BACKGROUND] != dark.color[UI_COLOR_BACKGROUND]);
-    assert(light.color[UI_COLOR_FOREGROUND] != dark.color[UI_COLOR_FOREGROUND]);
-    assert(dark.motion_scale == 100 && light.motion_scale == 100);
-    for (int i = 0; i < UI_COLOR_COUNT; i++)
-        assert(light.dynamic[i].source == UI_PALETTE_NONE);
+    struct ui_theme scrim;
+    ui_theme_builtin(&scrim, UI_THEME_SCRIM);
+    assert(UI_THEME_BUILTIN_COUNT == 4);
+    assert(!strcmp(ui_theme_builtin_name(UI_THEME_SCRIM), "scrim"));
+    assert(scrim.color[UI_COLOR_BACKGROUND] == 0);
+    assert(scrim.color[UI_COLOR_FOREGROUND] == 0xffffff);
+    assert(scrim.color[UI_COLOR_MUTED] == 0xbdbdbd);
+    assert(scrim.color[UI_COLOR_STATUS_BG] == 0xcecece);
+    assert(scrim.color[UI_COLOR_STATUS_FG] == 0);
+    assert(scrim.metric[UI_METRIC_ROW_HEIGHT] == 30);
+    assert(scrim.metric[UI_METRIC_LIST_X] == 10);
+    assert(scrim.metric[UI_METRIC_LIST_Y] == 46);
+    assert(scrim.metric[UI_METRIC_LIST_BOTTOM] == 10);
+    assert(scrim.metric[UI_METRIC_STATUS_HEIGHT] == 35);
+    assert(scrim.metric[UI_METRIC_STATUS_TEXT_Y] == 8);
+    assert(scrim.metric[UI_METRIC_STATUS_ICON_Y] == 5);
+    assert(!strcmp(scrim.font[UI_FONT_LIST], "18-noto-sans"));
+    assert(!strcmp(scrim.font[UI_FONT_TITLE], "18-noto-sans-bold"));
+    assert(!strcmp(scrim.font[UI_FONT_ICON], "24x24-icons"));
+    assert(!strcmp(scrim.font[UI_FONT_WPS_TIME], "12-noto-sans"));
+    assert(scrim.background[UI_BG_LIST] == UI_BG_BLURRED_COVER);
+    assert(scrim.background[UI_BG_WPS] == UI_BG_COVER_SCRIM);
+    assert(scrim.background[UI_BG_HANDOFF] == UI_BG_COVER_SCRIM);
+    assert(scrim.background[UI_BG_STATUS] == UI_BG_COVER_TINT);
+    assert(scrim.color[UI_COLOR_HANDOFF_MUTED] == 0x999999);
+    assert(scrim.metric[UI_METRIC_HANDOFF_COVER_SIZE] == 96);
+    assert(scrim.metric[UI_METRIC_SPLASH_PROGRESS_GAP] == 4);
+    assert(scrim.motion_scale == 100);
 }
 
 static void check_parser(void)
 {
     struct ui_theme theme;
-    ui_theme_builtin(&theme, true);
+    ui_theme_builtin(&theme, UI_THEME_SCRIM);
 
     static const char overrides[] =
         "  # 中文主题\r\n\r\n podbox-theme = 1 \r\n"
@@ -213,13 +208,45 @@ static void check_palette(void)
     assert(ui_theme_color(&theme, UI_COLOR_ACCENT, &palette) == 0xffffff);
 }
 
-/* Plastic's bars are Apple's rows: exact at their own height, and with the
- * edge lines kept when a row is shorter. */
+/* Classic draws with stock's bitmaps. Its selection bar is
+ * stock's rows, whatever the theme file sets:
+ * exact at their own height, and with the edge lines kept when a row is
+ * shorter. */
 static void check_plastic(void)
 {
     struct ui_theme theme;
-    ui_theme_builtin(&theme, UI_THEME_PLASTIC);
+    ui_theme_builtin(&theme, UI_THEME_CLASSIC);
     assert(theme.style[UI_STYLE_ART] == UI_ART_PLASTIC);
+    assert(theme.background[UI_BG_LIST] == UI_BG_SOLID);
+    assert(theme.background[UI_BG_WPS] == UI_BG_SOLID);
+    assert(theme.background[UI_BG_STATUS] == UI_BG_SOLID);
+    for (int i = 0; i < UI_COLOR_COUNT; i++)
+        assert(theme.dynamic[i].source == UI_PALETTE_NONE);
+    assert(!strcmp(ui_theme_builtin_name(UI_THEME_CLASSIC), "classic"));
+    assert(theme.style[UI_STYLE_MENU_TREE] == UI_MENU_TREE_ASTRAPOD);
+    assert(theme.style[UI_STYLE_QUICK_SCREEN] == UI_QUICK_SCREEN_HUD);
+    assert(theme.style[UI_STYLE_DIALOG] == UI_DIALOG_CLASSIC);
+
+    /* Fruit Company is Classic with the stock menu tree */
+    struct ui_theme fruit;
+    ui_theme_builtin(&fruit, UI_THEME_FRUIT_COMPANY);
+    assert(!strcmp(ui_theme_builtin_name(UI_THEME_FRUIT_COMPANY),
+                   "fruit-company"));
+    assert(fruit.style[UI_STYLE_MENU_TREE] == UI_MENU_TREE_STOCK);
+    assert(fruit.style[UI_STYLE_MOTION] == UI_MOTION_STANDARD);
+
+    /* Fruit Company Ultra is Fruit Company with style.motion=ultra */
+    struct ui_theme ultra;
+    ui_theme_builtin(&ultra, UI_THEME_FRUIT_COMPANY_ULTRA);
+    assert(!strcmp(ui_theme_builtin_name(UI_THEME_FRUIT_COMPANY_ULTRA),
+                   "fruit-company-ultra"));
+    assert(ultra.style[UI_STYLE_MOTION] == UI_MOTION_ULTRA);
+    ultra.style[UI_STYLE_MOTION] = UI_MOTION_STANDARD;
+    assert(!memcmp(&ultra, &fruit, sizeof(fruit)));
+
+    fruit.style[UI_STYLE_MENU_TREE] = UI_MENU_TREE_ASTRAPOD;
+    assert(!memcmp(&fruit, &theme, sizeof(theme)));
+    assert(!strcmp(theme.font[UI_FONT_WPS_TIME], "14-helvetica-bold"));
     const struct ui_theme_gradient *bar = &theme.gradient[UI_GRADIENT_SELECTION];
     assert(ui_theme_gradient_at(bar, 0, 25, 0) == 0x96c5da);
     assert(ui_theme_gradient_at(bar, 12, 25, 0) == 0x0484da);
@@ -227,14 +254,57 @@ static void check_plastic(void)
     assert(ui_theme_gradient_at(bar, 1, 24, 0) == 0x09a4e1);
     assert(ui_theme_gradient_at(bar, 22, 24, 0) == 0x0065d3);
     assert(ui_theme_gradient_at(bar, 23, 24, 0) == 0x004386);
-    assert(ui_theme_gradient_at(&theme.gradient[UI_GRADIENT_STATUS], 9, 20,
-                                0) == 0xcfd0d0);
+
+    static const char motion[] = "podbox-theme=1\nstyle.motion=ultra\n";
+    assert(ui_theme_parse(&theme, motion, sizeof(motion) - 1));
+    assert(theme.style[UI_STYLE_MOTION] == UI_MOTION_ULTRA);
+    static const char bad_motion[] = "podbox-theme=1\nstyle.motion=fast\n";
+    assert(!ui_theme_parse(&theme, bad_motion, sizeof(bad_motion) - 1));
 
     static const char file[] =
-        "podbox-theme=1\ngradient.status=000000,ffffff\nstyle.art=plastic\n";
+        "podbox-theme=1\ngradient.selection=000000,ffffff\nstyle.art=plastic\n";
     assert(ui_theme_parse(&theme, file, sizeof(file) - 1));
-    assert(ui_theme_gradient_at(&theme.gradient[UI_GRADIENT_STATUS], 19, 20,
-                                0) == 0x5b5b5b);
+    assert(ui_theme_gradient_at(&theme.gradient[UI_GRADIENT_SELECTION], 24, 25,
+                                0) == 0x004386);
+}
+
+/* Only Classic splits its menus, in the pane's own fonts. */
+static void check_menu_pane(void)
+{
+    struct ui_theme theme;
+    ui_theme_builtin(&theme, UI_THEME_SCRIM);
+    assert(theme.style[UI_STYLE_MENU_PANE] == UI_MENU_PANE_NONE);
+    assert(theme.style[UI_STYLE_QUICK_SCREEN] == UI_QUICK_SCREEN_TILES);
+    assert(theme.style[UI_STYLE_DIALOG] == UI_DIALOG_FLAT);
+    ui_theme_builtin(&theme, UI_THEME_CLASSIC);
+    assert(theme.style[UI_STYLE_MENU_PANE] == UI_MENU_PANE_SPLIT);
+    assert(!strcmp(theme.font[UI_FONT_PANE_TITLE], "17-helvetica-bold-pane"));
+    assert(!strcmp(theme.font[UI_FONT_PANE_TEXT], "13-helvetica-bold"));
+
+    static const char file[] = VERSION "style.menu_pane=split\n"
+        "font.pane_title=Local_20-Bold\nfont.pane_text=Local_12\n";
+    assert(ui_theme_parse(&theme, file, sizeof(file) - 1));
+    assert(theme.style[UI_STYLE_MENU_PANE] == UI_MENU_PANE_SPLIT);
+    assert(!strcmp(theme.font[UI_FONT_PANE_TITLE], "Local_20-Bold"));
+    assert(!strcmp(theme.font[UI_FONT_PANE_TEXT], "Local_12"));
+}
+
+/* Classic shares out the list's spare height among the rows and
+ * shows a setting's value in the smaller stock face; Scrim uses its list face. */
+static void check_list_rows(void)
+{
+    struct ui_theme theme;
+    ui_theme_builtin(&theme, UI_THEME_SCRIM);
+    assert(theme.style[UI_STYLE_LIST_ROWS] == UI_LIST_ROWS_PITCH);
+    ui_theme_builtin(&theme, UI_THEME_CLASSIC);
+    assert(theme.style[UI_STYLE_LIST_ROWS] == UI_LIST_ROWS_FILL);
+    assert(!strcmp(theme.font[UI_FONT_LIST_VALUE], "14-helvetica-bold-value"));
+
+    static const char file[] = VERSION "style.list_rows=fill\n"
+        "font.list_value=Local_12\n";
+    assert(ui_theme_parse(&theme, file, sizeof(file) - 1));
+    assert(theme.style[UI_STYLE_LIST_ROWS] == UI_LIST_ROWS_FILL);
+    assert(!strcmp(theme.font[UI_FONT_LIST_VALUE], "Local_12"));
 }
 
 int main(void)
@@ -243,7 +313,9 @@ int main(void)
     check_parser();
     check_palette();
     check_plastic();
-    puts("PASS native theme defaults, overrides, atomic validation and palette bounds");
+    check_menu_pane();
+    check_list_rows();
+    puts("PASS native theme defaults, overrides, atomic validation, palette bounds, menu pane and list rows");
     return 0;
 }
 ''', objects)

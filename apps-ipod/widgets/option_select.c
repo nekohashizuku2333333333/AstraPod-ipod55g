@@ -19,6 +19,7 @@
 #include "lang.h"
 #include "speech/talk.h"
 #include "settings/settings_list.h"
+#include "system/time_zone.h"
 #include "ui/scene.h"
 #include "sound.h"
 #include "list.h"
@@ -62,6 +63,14 @@ const char *option_get_valuestring(const struct settings_list *setting,
                                    char *buffer, int buf_len,
                                    intptr_t temp_var)
 {
+    if (setting->setting == &global_settings.time_zone)
+    {
+        size_t len = strcspn(global_settings.time_zone, "|");
+        snprintf(buffer, buf_len, "%.*s", (int)len,
+                 global_settings.time_zone);
+        return buffer;
+    }
+
     const char* str = buffer;
     if (HASFLAG(setting, F_BOOL_SETTING))
     {
@@ -92,7 +101,7 @@ const char *option_get_valuestring(const struct settings_list *setting,
         if (is_time_setting)
             str = option_get_timestring(buffer, buf_len, (long)temp_var, info_unit);
 
-        str_unit = unit_strings_core[info_unit];
+        str_unit = ui_unit_string(info_unit);
 
         if (formatter)
             str = formatter(buffer, buf_len, (int)temp_var, str_unit);
@@ -317,6 +326,81 @@ void option_select_next_val(const struct settings_list *setting,
     }
 }
 
+/* How many values a number setting from a table or a range has */
+static int number_count(const struct settings_list *setting)
+{
+    if (HASFLAG(setting, F_TABLE_SETTING))
+        return setting->table_setting->count;
+    const struct int_setting *info = setting->int_setting;
+    return info->step ? (info->max - info->min) / info->step + 1 : 1;
+}
+
+bool option_steps_in_place(const struct settings_list *setting)
+{
+    if (!setting)
+        return false;
+    if (HASFLAG(setting, F_BOOL_SETTING))
+        return true;
+    if (HASFLAG(setting, F_CHOICE_SETTING))
+        return setting->choice_setting->count <= OPTION_IN_PLACE_MAX;
+    if (HASFLAG(setting, F_TABLE_SETTING) || HASFLAG(setting, F_INT_SETTING))
+        return number_count(setting) <= OPTION_NUMBER_IN_PLACE_MAX;
+    return false;
+}
+
+/* The picker's OK with the next value chosen: stored, saved, then the
+ * callback, which a changed value always runs whatever the setting's
+ * F_CB_* flags say */
+void option_step_in_place(const struct settings_list *setting)
+{
+    if (HASFLAG(setting, F_BOOL_SETTING))
+    {
+        bool *value = setting->setting;
+        *value = !*value;
+        settings_save();
+        if (setting->bool_setting->option_callback)
+            setting->bool_setting->option_callback(*value);
+    }
+    else if (HASFLAG(setting, F_CHOICE_SETTING))
+    {
+        const struct choice_setting *info = setting->choice_setting;
+        int *value = setting->setting;
+        *value = (*value < 0 || *value + 1 >= info->count) ? 0 : *value + 1;
+        settings_save();
+        if (info->option_callback)
+            info->option_callback(*value);
+    }
+    else if (HASFLAG(setting, F_TABLE_SETTING))
+    {
+        /* A value off the table steps to the first one above it */
+        const struct table_setting *info = setting->table_setting;
+        int *value = setting->setting;
+        int i = 0;
+        while (i < info->count && info->values[i] != *value)
+            i++;
+        if (i < info->count)
+            i++;
+        else
+            for (i = 0; i < info->count && info->values[i] < *value; i++)
+                ;
+        *value = info->values[i < info->count ? i : 0];
+        settings_save();
+        if (info->option_callback)
+            info->option_callback(*value);
+    }
+    else
+    {
+        const struct int_setting *info = setting->int_setting;
+        int *value = setting->setting;
+        int next = *value + info->step;
+        bool past = info->step < 0 ? next < info->max : next > info->max;
+        *value = past ? info->min : next;
+        settings_save();
+        if (info->option_callback)
+            info->option_callback(*value);
+    }
+}
+
 static int selection_to_val(const struct settings_list *setting, int selection)
 {
     /* rockbox: comment 'set but unused' variables
@@ -483,6 +567,9 @@ bool option_screen(const struct settings_list *setting,
                    struct viewport parent[NB_SCREENS],
                    bool use_temp_var, const unsigned char* option_title)
 {
+    if (setting->setting == &global_settings.time_zone)
+        return time_zone_picker() == MENU_ATTACHED_USB;
+
     int action;
     bool done = false, usb = false;
     struct gui_synclist lists;
@@ -544,7 +631,7 @@ bool option_screen(const struct settings_list *setting,
             lists.wraparound = false;
 
         /* HZ so the status bar redraws */
-        bool handled = list_do_action(CONTEXT_LIST, ui_scene_timeout(&modal, HZ), &lists, &action);
+        bool handled = list_do_action(CONTEXT_LIST | CONTEXT_FRUIT_NAV, ui_scene_timeout(&modal, HZ), &lists, &action);
         ui_scene_update(&modal, handled);
         if (handled
             && (action == ACTION_LIST_VOLUP || action == ACTION_LIST_VOLDOWN))

@@ -86,10 +86,60 @@ static void test_actions(void)
     assert(apply("K\tw1:p2\t0") == 'K' && model.nactions == 0);
 }
 
+static void test_link_replacement(void)
+{
+    hr_model_reset(&model);
+    assert(apply("HR\t1\tComputer") == 'H');
+    assert(apply("W\t1\n#\tT3\nt3p1\t-\t0\t1\t0\t0\tProject") == 'W');
+    assert(apply("A\tt3p1\t1\nt3t1\tcodex\tw\t0\tThread\tModel\tSummary") == 'A');
+    assert(apply("T\t0\t0\t1") == 'T');
+    strcpy(model.actions_target, "t3t1");
+    assert(apply("K\tt3t1\t1\ninterrupt\tInterrupt\t1") == 'K');
+    assert(apply("V\ttalk") == 'V');
+    assert(apply("R\t1\tok") == 'R');
+    model.nquestions = 1;
+
+    hr_model_link_lost(&model);
+    assert(!model.hello && !model.tick_seen && !model.t3_health_known);
+    assert(!model.nquestions && !model.voice && !model.result_new);
+    assert(!model.actions_valid && !model.actions_target[0] && !model.nactions);
+    assert(model.nws == 1 && !strcmp(model.ws[0].id, "t3p1"));
+    assert(model.agents_valid && model.nagents == 1 &&
+           !strcmp(model.agents[0].pane, "t3t1"));
+
+    assert(apply("HR\t1\tComputer") == 'H');
+    assert(apply("T\t0\t0\t0") == 'T');
+    assert(model.hello && model.tick_seen && model.t3_health_known && !model.t3_ok);
+    assert(apply("T\t0\t0\t1") == 'T' && model.t3_ok);
+}
+
+static void test_thread_list(void)
+{
+    hr_model_reset(&model);
+    assert(apply("HR\t1\tComputer") == 'H' && !model.thread_list);
+    reject("TL\t2");
+    reject("TL\t1\textra");
+    reject("TL\t1\nTL\t1");
+    assert(apply("TL\t1") == 'L' && model.thread_list);
+    assert(apply("M\tt3") == 'M' && model.thread_list && model.hello);
+    assert(apply("M\therdr") == 'M' && model.thread_list);
+    assert(apply("M\tt3") == 'M');
+    assert(apply("A\tt3\t2\nt3t2\tcodex\tb\t1\tAsk\tpodbox\tWaiting\n"
+                 "t3t9\tcodex\tw\t0\tRun\tdesktop\tWorking") == 'A');
+    assert(model.agents_valid && !strcmp(model.agents_ws, "t3"));
+    assert(model.nagents == 2 && !strcmp(model.agents[1].title, "desktop"));
+    hr_model_link_lost(&model);
+    assert(model.thread_list && model.agents_valid);
+    /* A new session's daemon announces it again, or serves projects only */
+    assert(apply("HR\t1\tOlder computer") == 'H' && !model.thread_list);
+}
+
 int main(void)
 {
     test_workspaces();
     test_actions();
+    test_link_replacement();
+    test_thread_list();
     puts("agents_t3_model_test: all passed");
     return 0;
 }

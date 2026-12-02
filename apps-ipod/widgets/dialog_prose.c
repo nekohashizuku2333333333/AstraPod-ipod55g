@@ -30,6 +30,7 @@
 #include "api/misc.h"
 #include "settings/settings.h"
 #include "speech/talk.h"
+#include "ui/native_theme_runtime.h"
 #include "lang.h"
 
 /* Wrapped lines held at once. Longer than any explanation worth reading on a
@@ -58,6 +59,8 @@ struct prose
 
     enum prose_focus focus;
     int  sel;           /* 0 = cancel, 1 = accept */
+    int  head_font;
+    int  btn_font;
 };
 
 static int prose_wrap(const char *body, int w, int font);
@@ -78,6 +81,29 @@ static void prose_measure(struct dialog *d, struct screen *s,
     int fh = font_get(box->font)->height, lines, fixed, max;
     int sw = d->fb ? d->fb_w : s->lcdwidth;
     int sh = d->fb ? d->fb_h : s->lcdheight;
+
+    if (dialog_is_classic() && !d->fb)
+    {
+        const int pad_x = 14;
+        const int pad_top = 12;
+        const int pad_bot = 10;
+        int hfont = p->head_font >= 0 ? p->head_font : box->font;
+        int hdr_h = p->title ? (font_get(hfont)->height + 8) : 0;
+        int foot_h = p->cancel ? DIALOG_POPUP_PAIR_FOOTER_H : DIALOG_POPUP_FOOTER_H + 4 + fh;
+        int box_w = MIN(sw - 32, 282);
+        int text_w = box_w - 2 * pad_x - PROSE_BAR_W - PROSE_BAR_GAP;
+        d->style.box_margin = 0;
+        lines = prose_wrap(p->body, text_w, box->font);
+        fixed = pad_top + hdr_h + pad_bot + foot_h;
+        max = sh * 86 / 100;
+        if (fixed + lines * fh > max)
+            lines = MAX((max - fixed) / fh, 1);
+        box->width = box_w;
+        box->height = fixed + MAX(lines, 1) * fh;
+        box->x = (sw - box->width) / 2;
+        box->y = (sh - box->height) / 2;
+        return;
+    }
 
     dialog_get_insets(&d->style, &in);
     box->width  = sw * PROSE_W_PCT / 100;
@@ -127,6 +153,95 @@ static void prose_draw(struct dialog *d, struct screen *s,
 {
     struct prose *p = data;
     int fh = font_get(content->font)->height;
+    if (dialog_is_classic() && !d->fb)
+    {
+        const int pad_x = 14;
+        const int pad_top = 12;
+        const int pad_bot = 10;
+        int hfont = p->head_font >= 0 ? p->head_font : content->font;
+        int bfont = p->btn_font >= 0 ? p->btn_font : content->font;
+        int kfont = content->font;
+        int hch = font_get(hfont)->height;
+        int hdr_h = p->title ? (hch + 8) : 0;
+        int foot_h = p->cancel ? DIALOG_POPUP_PAIR_FOOTER_H : DIALOG_POPUP_FOOTER_H + 4 + fh;
+        int foot_y = content->height - foot_h;
+        int body_top = pad_top + hdr_h;
+        int body_h = foot_y - body_top - pad_bot;
+        unsigned shadow = LCD_RGBPACK(4, 10, 24);
+        if (body_h < fh)
+            body_h = fh;
+        int text_w = content->width - 2 * pad_x - PROSE_BAR_W - PROSE_BAR_GAP;
+        p->visible = MAX(1, body_h / fh);
+        p->lines = prose_wrap(p->body, text_w, content->font);
+        if (p->scroll > p->lines - p->visible)
+            p->scroll = p->lines - p->visible;
+        if (p->scroll < 0)
+            p->scroll = 0;
+
+        if (p->title)
+        {
+            int old_font = content->font;
+            s->setfont(hfont);
+            int tw = 0;
+            s->getstringsize((const unsigned char *)p->title, &tw, NULL);
+            struct viewport tvp = *content;
+            tvp.x = content->x + pad_x;
+            tvp.y = content->y + pad_top - 1;
+            tvp.width = MAX(1, content->width - 2 * pad_x);
+            tvp.height = hch + 1;
+            struct viewport *prev = s->set_viewport(&tvp);
+            int tx = tw < tvp.width ? (tvp.width - tw) / 2 : 0;
+            dialog_draw_shadow_text(s, tx, 1, p->title,
+                                    LCD_RGBPACK(255, 255, 255), shadow, -1);
+            s->set_viewport(prev);
+            s->setfont(old_font);
+        }
+
+        s->set_drawmode(DRMODE_FG);
+        int y = body_top;
+        for (int i = 0; i < p->visible; i++)
+        {
+            int n = p->scroll + i;
+            if (n >= p->lines)
+                break;
+            s->set_foreground(shadow);
+            s->putsxyf(pad_x, y - 1, "%.*s",
+                       prose_lines[n].len, prose_lines[n].str);
+            s->set_foreground(LCD_RGBPACK(234, 240, 250));
+            s->putsxyf(pad_x, y, "%.*s",
+                       prose_lines[n].len, prose_lines[n].str);
+            y += fh;
+        }
+        s->set_drawmode(DRMODE_SOLID);
+        if (p->lines > p->visible)
+        {
+            int sx = content->width - pad_x - PROSE_BAR_W + 4;
+            int thumb_h = MAX(12, body_h * p->visible / p->lines);
+            int max_scroll = p->lines - p->visible;
+            int thumb_y = body_top + (max_scroll > 0
+                ? (body_h - thumb_h) * p->scroll / max_scroll : 0);
+            s->set_foreground(LCD_RGBPACK(26, 48, 86));
+            s->fillrect(sx, body_top, PROSE_BAR_W, body_h);
+            s->set_foreground(LCD_RGBPACK(176, 200, 232));
+            s->fillrect(sx, thumb_y, PROSE_BAR_W, thumb_h);
+        }
+
+        if (!p->cancel)
+        {
+            bool scrollable = p->lines > p->visible;
+            int single_y = scrollable ? foot_y : content->height - DIALOG_POPUP_FOOTER_H;
+            dialog_draw_popup_single_footer(s, 0, single_y, content->width,
+                                            p->accept, "SELECT / MENU",
+                                            scrollable, bfont, kfont);
+        }
+        else
+            dialog_draw_popup_pair_footer(s, 0, foot_y, content->width,
+                                          p->cancel, "/ MENU", true,
+                                          p->accept, "SELECT /", true,
+                                          bfont, kfont);
+        return;
+    }
+
     int bh = fh + 8;
     int top = prose_title_h(p);
     /* Room for the scrollbar whether or not one is drawn. Measuring against
@@ -208,11 +323,65 @@ static void prose_speak_button(const struct prose *p)
         talk_string(p->sel == 1 ? p->accept : p->cancel, false);
 }
 
+static const struct button_mapping *prose_classic_keymap(int context)
+{
+#if BUTTON_REMOTE != 0
+    if (context & CONTEXT_REMOTE)
+        return get_context_mapping(CONTEXT_STD | CONTEXT_REMOTE);
+#endif
+    (void)context;
+    static const struct button_mapping keys[] = {
+        { ACTION_STD_PREV,       BUTTON_SCROLL_BACK,                BUTTON_NONE   },
+        { ACTION_STD_PREVREPEAT, BUTTON_SCROLL_BACK|BUTTON_REPEAT,  BUTTON_NONE   },
+        { ACTION_STD_NEXT,       BUTTON_SCROLL_FWD,                 BUTTON_NONE   },
+        { ACTION_STD_NEXTREPEAT, BUTTON_SCROLL_FWD|BUTTON_REPEAT,   BUTTON_NONE   },
+        { ACTION_STD_OK,         BUTTON_SELECT | BUTTON_REL,        BUTTON_SELECT },
+        { ACTION_STD_OK,         BUTTON_RIGHT | BUTTON_REL,         BUTTON_RIGHT  },
+        { ACTION_STD_CANCEL,     BUTTON_LEFT | BUTTON_REL,          BUTTON_LEFT   },
+        { ACTION_STD_MENU,       BUTTON_MENU | BUTTON_REL,          BUTTON_MENU   },
+        { ACTION_WPS_PLAY,       BUTTON_PLAY | BUTTON_REL,          BUTTON_PLAY   },
+        { ACTION_NONE,           BUTTON_SELECT | BUTTON_REPEAT,     BUTTON_NONE   },
+        { ACTION_NONE,           BUTTON_RIGHT | BUTTON_REPEAT,      BUTTON_NONE   },
+        { ACTION_NONE,           BUTTON_LEFT | BUTTON_REPEAT,       BUTTON_NONE   },
+        { ACTION_NONE,           BUTTON_MENU | BUTTON_REPEAT,       BUTTON_NONE   },
+        { ACTION_NONE,           BUTTON_PLAY | BUTTON_REPEAT,       BUTTON_NONE   },
+        LAST_ITEM_IN_LIST
+    };
+    return keys;
+}
+
 static int prose_action(struct dialog *d, int action, void *data)
 {
     struct prose *p = data;
 
-    (void)d;
+    if (dialog_is_classic() && !d->fb)
+    {
+        switch (action)
+        {
+        case ACTION_STD_NEXT:
+        case ACTION_STD_NEXTREPEAT:
+            if (p->scroll + p->visible < p->lines)
+                p->scroll++;
+            return DIALOG_CONTINUE;
+        case ACTION_STD_PREV:
+        case ACTION_STD_PREVREPEAT:
+            if (p->scroll > 0)
+                p->scroll--;
+            return DIALOG_CONTINUE;
+        case ACTION_STD_OK:
+            return DIALOG_ACCEPT;
+        case ACTION_STD_CANCEL:
+        case ACTION_STD_MENU:
+            return DIALOG_CANCEL;
+        case ACTION_WPS_PLAY:
+            dialog_handle_playback(action);
+            return DIALOG_CONTINUE;
+        default:
+            if (default_event_handler(action) == SYS_USB_CONNECTED)
+                return DIALOG_ABORT;
+            return DIALOG_CONTINUE;
+        }
+    }
 
     switch (action)
     {
@@ -335,6 +504,10 @@ static int prose_run(const char *title, const char *body,
     p.accept = accept_label;
     p.cancel = cancel_label;
     p.sel    = accept_default ? 1 : 0;  /* once the buttons are reached */
+    p.head_font = (dialog_is_classic() && !fb)
+                ? ui_theme_current_font_load(UI_FONT_TITLE, 48) : -1;
+    p.btn_font = (dialog_is_classic() && !fb)
+               ? ui_theme_current_font_load(UI_FONT_LIST_VALUE, 32) : -1;
 
     dialog_init(&d, CONTEXT_STD, title, NULL, &prose_cb, &p);
     d.motion_route = fb ? "rotated-prose" : "prose";
@@ -342,7 +515,8 @@ static int prose_run(const char *title, const char *body,
     d.fb_w = fb_w;
     d.fb_h = fb_h;
     d.present = present;
-    d.keymap = keymap;
+    d.keymap = keymap ? keymap
+             : (dialog_is_classic() && !fb ? prose_classic_keymap : NULL);
     if (global_settings.talk_menu)
     {
         if (title)
@@ -350,7 +524,10 @@ static int prose_run(const char *title, const char *body,
         talk_string(body, true);
     }
 
-    return dialog_run(&d, TIMEOUT_BLOCK);
+    int res = dialog_run(&d, TIMEOUT_BLOCK);
+    font_unload(p.head_font);
+    font_unload(p.btn_font);
+    return res;
 }
 
 bool dialog_prose_confirm(const char *title, const char *body,

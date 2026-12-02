@@ -29,8 +29,9 @@
 /* Rank decides who waits. A task *outranks* another when its rank is the
  * smaller number: it runs first, and it turns a running pass of the other
  * back. */
-#define BG_RANK_ART     1
-#define BG_RANK_FILES   2   /* last: a walk takes minutes, nothing waits on it */
+#define BG_RANK_GENIUS  1
+#define BG_RANK_ART     2
+#define BG_RANK_FILES   3   /* last: a walk takes minutes, nothing waits on it */
 
 /* What "the library" looked like at some moment. A task is stale when the
  * marks move, so between them these are the whole definition of "something
@@ -52,6 +53,7 @@ struct bg_marks
 /* How a pass ended. */
 enum bg_result
 {
+    BG_DEFERRED,    /* foreground motion: keep the pending pass */
     BG_INTERRUPTED, /* stopped early or lacked memory: tried again later */
     BG_DONE,        /* covered the library: the marker is written */
     BG_FAILED,      /* could not read what it needed: shown as Failed, and
@@ -150,7 +152,7 @@ void bg_task_start(void);
 
 /* Queue an event for the task's handle_event(), to run on the thread. One
  * that arrives during a USB session is thrown away unhandled. */
-void bg_task_post(struct bg_task *task, long id);
+bool bg_task_post(struct bg_task *task, long id);
 /* Whether the task's event id is waiting on the queue. Exact only for an id
  * no other task posts. */
 bool bg_task_queued(const struct bg_task *task, long id);

@@ -29,6 +29,7 @@
 #include <string.h>
 #include "string-extra.h"    /* strmemccpy */
 #include "config.h"
+#include "ui/native_theme_runtime.h"
 #include "file.h"            /* off_t, open/close/rename/remove, fdprintf */
 #include "rbpaths.h"         /* ROCKBOX_DIR */
 #include "system/library_files.h"
@@ -41,6 +42,7 @@
 #include "core_alloc.h"
 #include "settings/settings.h"
 #include "lang.h"
+#include "logf.h"
 #include "widgets/splash.h"
 #include "widgets/dialog_prose.h"     /* dialog_prose_show */
 #include "reading_stats.h"
@@ -2435,7 +2437,17 @@ static bool tv_open(const char *file)
     {
         /* ts_open() takes the fd on success only, so close it ourselves. */
         io.close(io.ctx);
-        splashf(HZ * 2, "%s", ts_strerror(rc));
+        logf("text viewer: %s", ts_strerror(rc));
+        int message = LANG_VIEWER_CANT_OPEN_FILE;
+        switch (rc)
+        {
+            case BS_ERR_IO:     message = LANG_TEXT_VIEWER_IO_ERROR; break;
+            case BS_ERR_NOMEM:  message = LANG_OUT_OF_MEMORY; break;
+            case BS_ERR_FORMAT: message = LANG_TEXT_VIEWER_MALFORMED; break;
+            case BS_ERR_UNSUP:  message = LANG_VIEWER_UNSUPPORTED_FILE; break;
+            case TS_ERR_LOCKED: message = LANG_TEXT_VIEWER_DRM; break;
+        }
+        splash(HZ * 2, ID2P(message));
         return false;
     }
 
@@ -3084,6 +3096,8 @@ static const struct button_mapping *tv_side_keymap(int context)
 {
     if (context & CONTEXT_REMOTE)
         return get_context_mapping(CONTEXT_STD | CONTEXT_REMOTE);
+    if (ui_wheel_navigation())
+        return get_context_mapping(CONTEXT_STD);
     return global_settings.text_viewer_orientation == TV_ORIENT_RIGHT
            ? tv_side_keys_right : tv_side_keys_left;
 }
@@ -3712,7 +3726,7 @@ int text_viewer(const char *file)
 
         if (tv_book_done)
             goto done;
-        if (tv_side)
+        if (tv_side && !ui_wheel_navigation())
         {
             long b = agents_shortcut_get_button(timeout);
 #ifdef HAVE_USB_PODLINK
@@ -3785,12 +3799,18 @@ int text_viewer(const char *file)
 
             case ACTION_STD_NEXT:
             case ACTION_STD_NEXTREPEAT:
-                tv_wheel(1);
+                if (ui_wheel_navigation() && !global_settings.text_viewer_wheel_scrub)
+                    tv_next_page();
+                else
+                    tv_wheel(1);
                 break;
 
             case ACTION_STD_PREV:
             case ACTION_STD_PREVREPEAT:
-                tv_wheel(-1);
+                if (ui_wheel_navigation() && !global_settings.text_viewer_wheel_scrub)
+                    tv_prev_page();
+                else
+                    tv_wheel(-1);
                 break;
 
             /* PLAY twice goes sideways, right hand; once, with Read Aloud

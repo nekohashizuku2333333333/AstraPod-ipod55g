@@ -1,14 +1,16 @@
 # Animated Now Playing lyrics (FU57)
 
-SELECT opens the same lyrics page for local playback, Rufin and Cider.
-Holding the dock Apple Remote Play/Pause for 300 ms toggles the page in
-either direction. A dock tap pauses or resumes. The click-wheel
-Play hold still opens the WPS context menu. MENU returns
-to Now Playing too, including entry through a context menu. The previous local
-SELECT action, including the A/B marker key, is reachable with SELECT+PLAY.
-Cider A/B markers also use SELECT+PLAY. The local setting still stores its
-previous action under `wps select action` for configuration compatibility. The English settings
-label is `SELECT+PLAY Action`.
+On Now Playing, hold the click-wheel PLAY button for one second to open
+Lyrics; it starts to open while the button is still down, one second after
+the press. Releasing just short of the second, after 0.85 s, opens it too. Use the same gesture in
+Lyrics to return to Now Playing. A shorter press pauses or resumes on
+release. Keep holding to power off.
+The gesture works in every theme with local playback, Rufin and Cider.
+
+SELECT+PLAY switches between Agents and Now Playing. MENU also returns from
+Lyrics to Now Playing. In Scrim and Classic, SELECT still opens Lyrics.
+The dock Apple Remote keeps its own controls: hold
+Play/Pause for 300 ms to toggle Lyrics, or tap it to pause or resume.
 
 The wheel follows list direction (clockwise advances); remote + goes to the
 previous line and - to the next line. Remote reports always move one line;
@@ -39,7 +41,7 @@ to the same remote track. The local source releases the remote document.
 
 Local playback looks for timed sidecars (.lrc, .lrc8, .snc) beside the audio
 file and in its parent directories, then for .txt sidecars. With no sidecar,
-SELECT reads lyrics directly from the audio file. MP4 uses UTF-8 `©lyr`.
+The page reads lyrics directly from the audio file. MP4 uses UTF-8 `©lyr`.
 FLAC and Ogg Vorbis use `LYRICS` or `UNSYNCEDLYRICS`. MP3 prefers a
 millisecond-timed ID3v2 `SYLT` frame, with `USLT` as a fallback.
 Text tags accept LRC, enhanced LRC and plain text. Source files open read-only.
@@ -65,6 +67,23 @@ app_buffer, the ready frame replaces the loading frame directly. Exit fades
 through the fallback colour in two halves, track changes fade out/in in two
 100 ms halves, and glyphs use interpolated colours.
 
+Under `style.lyrics=classic` (Classic and Fruit Company) the page has no
+status bar. As the page opens from Now Playing, the status bar rises out
+of the top of the screen while Now Playing's progress row slides down,
+until the bar ends 4 px above the bottom of the screen; both take the same
+eased 333 ms. On return the status bar falls back into place, showing the
+current time and battery, while the progress row slides back up; its
+reflection fades out on the way. The lyrics fill the screen above the
+progress row and zoom in over Now Playing with soft edges. Lines sit on
+24 px rows in 16 px Helvetica. The current line, at 42% of the lyrics
+area, is drawn at full strength; the lines around it are lighter, as set by
+the previous and next line opacity. Untimed lyrics start at the top of the
+screen as a page of black text. With no lyrics, embossed grey text sits in
+the middle. The page background is `gradient.lyrics`, one colour per row,
+so a frame costs what the solid fill costs. Its last 16 rows fade into the
+progress row's paper. The progress row redraws when the bar gains a pixel
+or either time changes.
+
 The lyrics background uses the scrim theme's 320 px picture, shifted up by
 40 px, with radius 12 on the decimated cover. The page copies a compatible
 cached skin blur when available. On a miss it uses the same image filter
@@ -85,6 +104,8 @@ records the session number, uptime at entry, source, timing mode and time
 spent on the page. Source and timing mode describe the track at exit.
 When the active file has little room for another session, it replaces
 `/.rockbox/lyrics-perf.1.txt`. The two files use at most 64 KiB together.
+`press to entry ms` is the time from pressing the button that opened the
+page to the page starting, or −1 when no button was held.
 Frame times cover rendering and
 LCD submission. The file reports sample counts and average, p95 and maximum
 times per phase and per animation. P95 is a histogram upper bound. Wait is

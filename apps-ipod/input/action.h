@@ -23,6 +23,10 @@
 #define CONTEXT_CUSTOM  0x40000000 /* | this against anything to get your context number */
 #define CONTEXT_CUSTOM2 0x20000000 /* as above */
 #define CONTEXT_PLUGIN  0x10000000 /* for plugins using get_custom_action */
+/* Physical LEFT/RIGHT/PLAY are transport keys on Fruit navigation pages. */
+#define CONTEXT_FRUIT_NAV 0x01000000
+
+#define CONTEXT_WHEEL_DETENTS 0x02000000 /* physical wheel steps for this input context */
 #define CONTEXT_REMAPPED 0x08000000 /* marker for key remap context table */
 #define CORE_CONTEXT_REMAP(context) (CONTEXT_REMAPPED | context)
 #define CONTEXT_LOCKED  0x04000000 /* flag to use alternate keymap when screen is locked */
@@ -100,6 +104,11 @@ enum {
     CONTEXT_MUSIC_QUIZ, /* uses the ACTION_QUIZ_ defines below */
     CONTEXT_LIST_SELECT, /* a list in selecting mode: ACTION_LS_ */
     CONTEXT_AGENTS, /* System > Agents: a list with ACTION_AGENTS_TALK */
+    CONTEXT_VIDEO_PLAYBACK, /* Native movie player, uses the WPS keymap. */
+    CONTEXT_DIALOG, /* A dialog with its own button map. */
+    CONTEXT_PAGED_LIST, /* Physical arrows page without leaving the list. */
+    CONTEXT_PHOTO_GRID, /* The grid keeps key presses across wheel events. */
+    CONTEXT_PHOTO_VIEW, /* Full-screen photos own raw remote gestures. */
     LAST_CONTEXT_PLACEHOLDER,
 };
 
@@ -157,7 +166,7 @@ enum {
     ACTION_WPS_ABSETA_PREVDIR, /* these should be safe to put together seen as */
     ACTION_WPS_ABSETB_NEXTDIR, /* you shouldnt want to change dir in ab-mode */
     ACTION_WPS_ABRESET,
-    ACTION_WPS_HOTKEY,
+    ACTION_WPS_HOTKEY, /* Reserved for Rockbox plugin compatibility. */
 
     /* list and tree page up/down */
     ACTION_LISTTREE_PGUP,/* optional */
@@ -337,7 +346,15 @@ enum {
     ACTION_AGENTS_REMOTE_TALK,
     ACTION_AGENTS_DISCARD,
     ACTION_AGENTS_TALK_END,
+    ACTION_AGENTS_LEFT_DOWN,
+    ACTION_AGENTS_RIGHT_DOWN,
+    ACTION_AGENTS_LEFT,
+    ACTION_AGENTS_RIGHT,
     ACTION_AGENTS_LEFT_REPEAT,
+    ACTION_AGENTS_RIGHT_REPEAT,
+    ACTION_AGENTS_SELECT_DOWN,
+    ACTION_AGENTS_SELECT_UP,
+    ACTION_AGENTS_SELECT_REPEAT,
     ACTION_AGENTS_SWITCH,
     ACTION_AGENTS_REMOTE_SWITCH,
     ACTION_AGENTS_COVERS,
@@ -365,6 +382,11 @@ int get_custom_action(int context,int timeout,
 /* Scope MENU to one step back in Now Playing's control-menu subtree. */
 bool action_set_menu_back(bool enabled);
 bool action_menu_back(void);
+/* While set, PLAY on a Fruit navigation page reaches the page, as
+ * ACTION_TREE_WPS, instead of toggling playback. */
+void action_set_page_play(bool page_play);
+
+/* Raw UI polling with the same LEFT/RIGHT ownership and global PLAY. */
 
 int get_action(int context, int timeout);
 

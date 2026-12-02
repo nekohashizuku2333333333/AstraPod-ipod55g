@@ -10,6 +10,7 @@
 
 void ui_theme_snapshot(struct ui_theme *out);
 unsigned ui_theme_generation(void);
+const char *ui_theme_active_name(void);
 unsigned ui_theme_metric(enum ui_metric_role role);
 unsigned ui_theme_rgb565(enum ui_color_role role);
 unsigned ui_theme_duration(unsigned frames);
@@ -19,6 +20,10 @@ unsigned ui_theme_motion(enum ui_motion_role role, unsigned frames,
                          unsigned base);
 /* The current theme's keyword for `role`; 0 without a theme. */
 unsigned ui_theme_style(enum ui_style_role role);
+/* Whether the theme asks for style.motion=ultra and motion is on. Every
+ * Ultra-only motion is gated on this, so with motion off Ultra draws
+ * exactly as its base theme. */
+bool ui_theme_ultra(void);
 /* The current theme's UI_EASE_* curve. */
 unsigned ui_theme_easing(void);
 int ui_theme_font_load(const struct ui_theme *, enum ui_font_role, int glyphs);
@@ -29,5 +34,11 @@ void ui_theme_current_font_path(enum ui_font_role role, char *path,
 void ui_theme_apply_settings(void);
 bool ui_theme_set(const char *name, bool fallback);
 int ui_theme_choose(void);
+
+/* The stock menu tree uses the click wheel for navigation. */
+static inline bool ui_wheel_navigation(void)
+{
+    return ui_theme_style(UI_STYLE_MENU_TREE) == UI_MENU_TREE_STOCK;
+}
 
 #endif

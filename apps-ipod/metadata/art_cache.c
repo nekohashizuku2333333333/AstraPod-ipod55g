@@ -34,6 +34,7 @@
 
 #include "system.h"
 #include "kernel.h"
+#include "lang.h"
 #include "core_alloc.h"
 #include "string-extra.h"
 #include "file.h"
@@ -52,6 +53,9 @@
 #include "system/debug_log.h"
 #include "database/tagcache.h"
 #include "database/db_spoken.h"   /* which albums are books */
+#ifndef DBTOOL
+#include "ui/motion_schedule.h"
+#endif
 #include "system/bg_task.h"         /* the caching pass runs as one */
 #include "files/book_index.h"       /* the books the pass visits */
 #include "files/zip_member.h"       /* a deflated cover, inflated */
@@ -329,7 +333,7 @@ static const char *aa_leaf(const char *path)
 
 /* A check's thumbnail sizes share one line: each adds to it, and aa_fill()
  * writes it once they are all made */
-static char aa_chk_sizes[128];
+static char aa_chk_sizes[256];
 
 static void aa_note_size(int size_index, const char *what)
 {
@@ -1283,12 +1287,17 @@ static bool aa_write_aat(const char *out_path, struct bitmap *bm, int size_index
 static void aa_note_decode(int size_index, const char *what, int retries,
                            int refails)
 {
-    char buf[48];
+    char buf[80];
 
-    snprintf(buf, sizeof(buf), "%s%s", what,
-             jpeg_read_retries == retries ? ""
-             : jpeg_read_retry_failures != refails ? " (read failed twice)"
-             : " (read retried: ok)");
+    if (!aa_checking)
+        return;
+    if (jpeg_read_retries == retries)
+        strlcpy(buf, what, sizeof(buf));
+    else
+        snprintf(buf, sizeof(buf), "%s %s", what,
+                 str(jpeg_read_retry_failures != refails
+                     ? LANG_ART_CHECK_READ_RETRY_FAILED
+                     : LANG_ART_CHECK_READ_RETRY_OK));
     aa_note_size(size_index, buf);
 }
 
@@ -1329,7 +1338,8 @@ static bool aa_generate_one(const struct aa_src *src, int size_index,
 
     if (ret <= 0 || bm.width <= 0 || bm.height <= 0)
     {
-        aa_note_decode(size_index, "failed", retries, refails);
+        aa_note_decode(size_index, str(LANG_ART_CHECK_THUMB_FAILED),
+                       retries, refails);
         return false;
     }
 
@@ -1343,7 +1353,9 @@ static bool aa_generate_one(const struct aa_src *src, int size_index,
     }
 
     ok = aa_write_aat(out_path, &bm, size_index);
-    aa_note_decode(size_index, ok ? "ok" : "not saved", retries, refails);
+    aa_note_decode(size_index, str(ok ? LANG_ART_CHECK_THUMB_OK :
+                                         LANG_ART_CHECK_THUMB_NOT_SAVED),
+                   retries, refails);
     return ok;
 }
 
@@ -1434,10 +1446,13 @@ static bool aa_generate_chained(int size_index, unsigned int dh,
 
         if (ret > 0 && aa_write_aat(out_path, &bm, size_index))
         {
-            char from[16];
-
-            snprintf(from, sizeof(from), "from %dpx", art_sizes[s].dim);
-            aa_note_size(size_index, from);
+            if (aa_checking)
+            {
+                char from[56];
+                snprintf(from, sizeof(from), str(LANG_ART_CHECK_THUMB_FROM),
+                         art_sizes[s].dim);
+                aa_note_size(size_index, from);
+            }
             return true;
         }
         if (ret > 0)
@@ -1534,9 +1549,26 @@ static void aa_ensure_fallback(void *workbuf, size_t workbuf_sz)
  * pending, or a task that outranks this one is waiting to start. Standing
  * down costs nothing: the pass resumes from where the thumbnails on disk
  * leave it. */
+static bool aa_motion_deferred;
+
 static bool aa_check_abort(void)
 {
-    return bg_task_should_stop(&art_cache_task);
+    if (bg_task_should_stop(&art_cache_task))
+        return true;
+#ifndef DBTOOL
+    /* Keep the pass at its checkpoint while the UI moves. Unwind when
+     * the shared worker is needed for glyphs, a panel, or storage handover. */
+    while (art_cache_task.running && ui_motion_active())
+    {
+        if (tagcache_is_busy() || bg_task_should_stop(&art_cache_task))
+        {
+            aa_motion_deferred = true;
+            return true;
+        }
+        sleep(1);
+    }
+#endif
+    return false;
 }
 
 /* Whether this pass looks up every folder's image. Off the directory cache
@@ -1562,10 +1594,10 @@ static bool aa_find_file(const char *probe_path)
 {
     if (art_folder_file(probe_path, aa_artpath, sizeof(aa_artpath)))
     {
-        aa_note("Folder image: %s", aa_leaf(aa_artpath));
+        aa_note(str(LANG_ART_CHECK_FOLDER_IMAGE), aa_leaf(aa_artpath));
         return true;
     }
-    aa_note("Folder image: none");
+    aa_note("%s", str(LANG_ART_CHECK_NO_FOLDER_IMAGE));
     return false;
 }
 
@@ -1587,10 +1619,10 @@ static bool aa_find_embedded(const char *path, struct aa_src *src)
         || !aa_id3.has_embedded_albumart
         || !image_embedded_usable(aa_id3.albumart.type))
     {
-        aa_note("Tags: no image");
+        aa_note("%s", str(LANG_ART_CHECK_NO_TAG_IMAGE));
         return false;
     }
-    aa_note("Tags: image, %lu KB",
+    aa_note(str(LANG_ART_CHECK_TAG_IMAGE),
             (unsigned long)(aa_id3.albumart.size + 1023) / 1024);
     src->path = path;
     src->emb_pos = aa_id3.albumart.pos;
@@ -1663,7 +1695,7 @@ static bool aa_fill(const struct aa_src *src, unsigned int stamp,
         return true;
     aa_miss = "would not decode";
     aa_miss_src = src->path;
-    aa_note("No thumbnail: %s would not decode", aa_leaf(src->path));
+    aa_note(str(LANG_ART_CHECK_THUMB_DECODE), aa_leaf(src->path));
     return false;
 }
 
@@ -1680,7 +1712,7 @@ static bool aa_find_itunes(const char *path, bool *aborted)
     }
     if (aa_itunes_state == AA_ITUNES_FAILED)
     {
-        aa_note("iTunes artwork index unavailable");
+        aa_note("%s", str(LANG_ART_CHECK_NO_ITUNES));
         *aborted = true;
         return false;
     }
@@ -1708,11 +1740,11 @@ static bool aa_cache_dir(const char *probe_path, unsigned int dh,
     if (!aa_check_all && slot->stamp != AA_STAMP_NONE && aa_thumbs_exist(dh))
         return true;
 
-    aa_note("Source: %s",
-            source == ART_SOURCE_FILES       ? "files only" :
-            source == ART_SOURCE_FILES_FIRST ? "files, then tags" :
-            source == ART_SOURCE_EMBEDDED    ? "tags only" :
-                                               "tags, then files");
+    aa_note(str(LANG_ART_CHECK_SOURCE),
+            str(source == ART_SOURCE_FILES       ? LANG_ART_SOURCE_FILES :
+                source == ART_SOURCE_FILES_FIRST ? LANG_ART_SOURCE_FILES_FIRST :
+                source == ART_SOURCE_EMBEDDED    ? LANG_ART_SOURCE_EMBEDDED :
+                                               LANG_ART_SOURCE_EMBEDDED_FIRST));
     if (aa_covers_central(w->artist, w->title)
         || (w->named && aa_book_file(probe_path)))
         goto from_file;
@@ -1760,7 +1792,7 @@ static bool aa_cache_dir(const char *probe_path, unsigned int dh,
             stamp += AA_STAMP_NO_EMBED + 1;
         src.itunes = &aa_itunes;
         src.path = aa_itunes.path;
-        aa_note("iTunes thumbnail: %s", aa_leaf(aa_itunes.path));
+        aa_note(str(LANG_ART_CHECK_ITUNES_THUMB), aa_leaf(aa_itunes.path));
         goto fill;
     }
     if (*aborted)
@@ -1779,7 +1811,7 @@ static bool aa_cache_dir(const char *probe_path, unsigned int dh,
               : aa_reread_tags ? "no image file or embedded image"
               : "no image file; tags not read again until an Update";
     aa_miss_src = NULL;
-    aa_note("No cover found");
+    aa_note("%s", str(LANG_ART_CHECK_NO_COVER));
     slot->stamp = embedded ? AA_STAMP_NO_EMBED : AA_STAMP_NONE;
     return false;
 
@@ -2027,7 +2059,7 @@ static bool aa_book_folder(const char *path, unsigned int salt,
 
     if (!end || aa_dir_shared(&aa_bookdirs, aa_hash_n(path, end - path) ^ salt))
     {
-        aa_note("Book folder: holds other books, not used");
+        aa_note("%s", str(LANG_ART_CHECK_OTHER_BOOKS));
         return false;
     }
     for (start = end; start > path && start[-1] != '/'; start--)
@@ -2036,7 +2068,7 @@ static bool aa_book_folder(const char *path, unsigned int salt,
                       art_name_alt_hash_n(start, end - start),
                       art_name_hash(name), art_name_alt_hash(name)))
     {
-        aa_note("Book folder: the author's, not used");
+        aa_note("%s", str(LANG_ART_CHECK_AUTHOR_FOLDER));
         return false;
     }
     return true;
@@ -2208,11 +2240,11 @@ static bool aa_central_find(const struct aa_person *p)
                  aa_central_names + c->name);
         if (art_file_usable(aa_artpath))
         {
-            aa_note("Artwork/People: %s", aa_leaf(aa_artpath));
+            aa_note(str(LANG_ART_CHECK_PEOPLE_FILE), aa_leaf(aa_artpath));
             return true;
         }
     }
-    aa_note("Artwork/People: none");
+    aa_note("%s", str(LANG_ART_CHECK_NO_PEOPLE_FILE));
     return false;
 }
 
@@ -2226,7 +2258,7 @@ static bool aa_covers_central(const char *artist, const char *title)
 
     if (!kt)
     {
-        aa_note("Artwork/Covers: no title to match");
+        aa_note("%s", str(LANG_ART_CHECK_NO_COVER_TITLE));
         return false;
     }
     for (pass = 0; pass < 2; pass++)
@@ -2241,12 +2273,12 @@ static bool aa_covers_central(const char *artist, const char *title)
                      aa_central_names + c->name);
             if (art_file_usable(aa_artpath))
             {
-                aa_note("Artwork/Covers: %s", aa_leaf(aa_artpath));
+                aa_note(str(LANG_ART_CHECK_COVERS_FILE), aa_leaf(aa_artpath));
                 return true;
             }
         }
     }
-    aa_note("Artwork/Covers: none");
+    aa_note("%s", str(LANG_ART_CHECK_NO_COVERS_FILE));
     return false;
 }
 
@@ -2371,7 +2403,7 @@ static void aa_people_settle(const char *path, unsigned int key, int up,
         return;
     if (aa_was_visited(key) || !(slot = aa_slot(key)))
     {
-        aa_note("No picture: the name clashes with a work's");
+        aa_note("%s", str(LANG_ART_CHECK_NAME_CLASH));
         p->flags |= AA_PERSON_DONE;       /* a work's key, or no room */
         return;
     }
@@ -2390,7 +2422,7 @@ static void aa_people_settle(const char *path, unsigned int key, int up,
             return;
         }
         if (!p->match)
-            aa_note("Named folder: none");
+            aa_note("%s", str(LANG_ART_CHECK_NO_NAMED_FOLDER));
     }
 
     if (p->match && !(p->flags & AA_PERSON_TRIED))
@@ -2399,7 +2431,7 @@ static void aa_people_settle(const char *path, unsigned int key, int up,
         if (!end || aa_hash_n(path, end - path) != p->match)
             return;                     /* for an item under it */
         p->flags |= AA_PERSON_TRIED;
-        aa_note("Named folder: %.*s", (int)(end - path), path);
+        aa_note(str(LANG_ART_CHECK_NAMED_FOLDER), (int)(end - path), path);
         if (aa_folder_image(path, end))
         {
             aa_person_fill(p, slot, path, up, c);
@@ -2427,7 +2459,7 @@ static void aa_people_settle(const char *path, unsigned int key, int up,
         if (aa_folder_image(path, end))
         {
             aa_chk_quiet = false;
-            aa_note("Folder above: %s", aa_artpath);
+            aa_note(str(LANG_ART_CHECK_PARENT_FOLDER), aa_artpath);
             aa_person_fill(p, slot, path, up, c);
             return;
         }
@@ -2660,11 +2692,11 @@ static bool aa_book_file(const char *path)
         strcpy(aa_artpath + stem, exts[i]);
         if (art_file_usable(aa_artpath))
         {
-            aa_note("Named after the file: %s", aa_leaf(aa_artpath));
+            aa_note(str(LANG_ART_CHECK_NAMED_AFTER_FILE), aa_leaf(aa_artpath));
             return true;
         }
     }
-    aa_note("Named after the file: none");
+    aa_note("%s", str(LANG_ART_CHECK_NO_NAMED_FILE));
     return false;
 }
 
@@ -2723,7 +2755,7 @@ static bool aa_book_visit(const struct book_entry *e, void *data)
     }
     else if (inside && e->cover_method == 0)
     {
-        aa_note("Inside the book: %lu KB",
+        aa_note(str(LANG_ART_CHECK_IN_BOOK),
                 (unsigned long)(e->cover_csize + 1023) / 1024);
         src.path = e->path;
         src.emb_pos = e->cover_at;
@@ -2733,7 +2765,7 @@ static bool aa_book_visit(const struct book_entry *e, void *data)
     else if (inside)
     {
         stamp = aa_art_stamp(e->path);
-        aa_note("Inside the book: %lu KB",
+        aa_note(str(LANG_ART_CHECK_IN_BOOK),
                 (unsigned long)(e->cover_usize + 1023) / 1024);
         if (slot->stamp != stamp || !aa_thumbs_exist(bh))
         {
@@ -2742,7 +2774,7 @@ static bool aa_book_visit(const struct book_entry *e, void *data)
                                     e->cover_usize, e->cover_method,
                                     AA_COVER_TMP, c->workbuf, c->worksz))
             {
-                aa_note("No cover: it would not unpack");
+                aa_note("%s", str(LANG_ART_CHECK_COVER_UNPACK));
                 return true;
             }
             tmp = true;
@@ -2751,9 +2783,9 @@ static bool aa_book_visit(const struct book_entry *e, void *data)
     }
     else
     {
-        aa_note(source == ART_SOURCE_FILES
-                ? "No cover found (Source does not look inside books)"
-                : "No cover found");
+        aa_note("%s", str(source == ART_SOURCE_FILES
+                ? LANG_ART_CHECK_NO_BOOK_COVER_FILES
+                : LANG_ART_CHECK_NO_COVER));
         if (slot->stamp > AA_STAMP_NO_EMBED)
             aa_remove_thumbs(bh);
         slot->stamp = AA_STAMP_NONE;
@@ -2813,9 +2845,14 @@ static void aa_tables_init(void *mem)
  * for scratch space would stop and restart the current track. */
 static int aa_pass_alloc(size_t size)
 {
-    if ((audio_status() & AUDIO_STATUS_PLAY) && core_allocatable() < size)
-        return -1;
-    return core_alloc(size);
+    bool playing = audio_status() & AUDIO_STATUS_PLAY;
+    int handle = playing ? core_alloc_free_space(size) : core_alloc(size);
+#ifdef PODBOX_MOTION_PROBE
+    if (handle <= 0 && getenv("PODBOX_MOTION_LOAD_PROBE"))
+        fprintf(stderr, "motion load: art needs %zu bytes, free=%zu at %ld\n",
+                size, core_allocatable(), (long)current_tick);
+#endif
+    return handle;
 }
 
 static enum bg_result aa_run_pass(void)
@@ -2829,7 +2866,7 @@ static enum bg_result aa_run_pass(void)
     bool completed;
     int since_yield = 0;
 
-    aa_io_failed = false;
+    aa_io_failed = aa_motion_deferred = false;
     worksz = aa_work_bytes();
     wh = aa_pass_alloc(worksz);
     if (wh <= 0)
@@ -2856,6 +2893,10 @@ static enum bg_result aa_run_pass(void)
 
     /* Includes placeholders and migration before the library walk. */
     cache_busy = true;
+#ifdef PODBOX_MOTION_PROBE
+    extern void sim_motion_work_started(const char *task);
+    sim_motion_work_started("art cache");
+#endif
     aa_ensure_dirs();
     /* A purge cut short leaves no stamp file, which saving one would hide */
     if (!aa_check_format_version())
@@ -2867,7 +2908,7 @@ static enum bg_result aa_run_pass(void)
         core_free(sh);
         core_free(wh);
         cache_busy = false;
-        return BG_INTERRUPTED;
+        return aa_motion_deferred ? BG_DEFERRED : BG_INTERRUPTED;
     }
     aa_itunes_state = AA_ITUNES_UNTRIED;
     aa_unreached = aa_libdirs.full = aa_bookdirs.full = false;
@@ -3055,6 +3096,8 @@ out:
     cache_busy = false;
     if (failed || aa_io_failed)
         return BG_FAILED;
+    if (aborted && aa_motion_deferred)
+        return BG_DEFERRED;
     return aborted ? BG_INTERRUPTED : BG_DONE;
 }
 
@@ -3124,6 +3167,13 @@ static void aa_handle_offer(void)
         timeout_register(&aa_offer_tmo, aa_offer_poll, HZ, 0);
         return;
     }
+#ifndef DBTOOL
+    if (ui_motion_active())
+    {
+        timeout_register(&aa_offer_tmo, aa_offer_poll, MAX(1, HZ / 10), 0);
+        return;
+    }
+#endif
 
     /* Copy the path out before any yield so a newer offer can't move it. */
     strlcpy(path, aa_offer.path, sizeof(path));
@@ -3174,6 +3224,13 @@ static void aa_handle_offer(void)
 
     for (i = 0; i < ART_CACHE_NUM_SIZES; i++)
     {
+#ifndef DBTOOL
+        if (ui_motion_active())
+        {
+            timeout_register(&aa_offer_tmo, aa_offer_poll, MAX(1, HZ / 10), 0);
+            break;
+        }
+#endif
         if (aa_check_abort())
             break;
         s = order[i];
@@ -3219,8 +3276,8 @@ static bool aa_check_ebook(const struct book_entry *e, void *data)
         return true;
     aa_chk_ebook = true;
     strlcpy(aa_chk_person, e->author ? e->author : "", sizeof(aa_chk_person));
-    aa_note("Ebook: %s, %s", e->title ? e->title : "", aa_chk_person);
-    aa_note("\nBOOK COVER");
+    aa_note(str(LANG_ART_CHECK_EBOOK), e->title ? e->title : "", aa_chk_person);
+    aa_note("\n%s", str(LANG_ART_CHECK_BOOK_COVER));
     if ((slot = aa_slot(bh)))
     {
         aa_remove_thumbs(bh);
@@ -3262,10 +3319,10 @@ static void aa_check_person(void *workbuf, size_t worksz, bool *aborted)
     if (*aborted)
         return;
     if (aa_chk_missed)
-        aa_note("Folders above: %d, no image", aa_chk_missed);
+        aa_note(str(LANG_ART_CHECK_NO_PARENT_IMAGE), aa_chk_missed);
     p = aa_person_get(aa_only_person, false);
     if (!p || !(p->flags & AA_PERSON_ART))
-        aa_note("No picture found");
+        aa_note("%s", str(LANG_ART_CHECK_NO_PICTURE));
     aa_stamp_append(aa_only_person, slot->stamp);
 }
 
@@ -3276,8 +3333,8 @@ static void aa_check_audiobook(void *workbuf, size_t worksz, bool *aborted)
     unsigned int bh = aa_hash(aa_chk_first);
     struct aa_stamp *slot = aa_slot(bh);
 
-    aa_note("\nBOOK COVER");
-    aa_note("From first track: %s", aa_leaf(aa_chk_first));
+    aa_note("\n%s", str(LANG_ART_CHECK_BOOK_COVER));
+    aa_note(str(LANG_ART_CHECK_FIRST_TRACK), aa_leaf(aa_chk_first));
     if (!slot)
         return;
     aa_only_book = bh;
@@ -3318,7 +3375,7 @@ static void aa_run_check(void)
     {
         if (wh > 0)
             core_free(wh);
-        aa_note("Not enough free memory right now");
+        aa_note("%s", str(LANG_ART_CHECK_MEMORY));
         goto done;
     }
     workbuf = core_get_data_pinned(wh);
@@ -3333,7 +3390,7 @@ static void aa_run_check(void)
     aa_ensure_dirs();
     if (!aa_check_format_version())
     {
-        aa_note("The art cache is being rebuilt: try again after");
+        aa_note("%s", str(LANG_ART_CHECK_REBUILD));
         goto out;
     }
     aa_check_all = aa_reread_tags = true;
@@ -3369,15 +3426,15 @@ static void aa_run_check(void)
                                   sizeof(aa_chk_person), tag_album,
                                   aa_chk_title, sizeof(aa_chk_title));
         tagcache_search_finish(&tcs);
-        aa_note("%s: %s, %s", kind == 1 ? "Audiobook"
-                : kind == 2 ? "Podcast" : "Music", aa_chk_title,
-                aa_chk_person);
+        aa_note("%s: %s, %s", str(kind == 1 ? LANG_ART_CHECK_AUDIOBOOK
+                : kind == 2 ? LANG_ART_CHECK_PODCAST : LANG_ART_CHECK_MUSIC),
+                aa_chk_title, aa_chk_person);
     }
 
     /* Every track, as a pass reads them, for who is in which folder */
     if (!tagcache_search(&tcs, tag_filename))
     {
-        aa_note("The database could not be read");
+        aa_note("%s", str(LANG_ART_CHECK_READ_DB));
         goto out;
     }
     aa_row.row = -2;
@@ -3431,10 +3488,10 @@ static void aa_run_check(void)
 
         aa_dirname(aa_chk_probe, aa_dir, sizeof(aa_dir));
         dh = key ? key : aa_hash(aa_dir);
-        aa_note("\nALBUM COVER");
-        aa_note("Folder: %s", aa_dir);
+        aa_note("\n%s", str(LANG_ART_CHECK_ALBUM_COVER));
+        aa_note(str(LANG_ART_CHECK_FOLDER), aa_dir);
         if (strcmp(aa_chk_probe, aa_chk_track))
-            aa_note("From first track: %s", aa_leaf(aa_chk_probe));
+            aa_note(str(LANG_ART_CHECK_FIRST_TRACK), aa_leaf(aa_chk_probe));
         if ((slot = aa_visit(dh)))
         {
             aa_cache_dir(aa_chk_probe, dh, slot, &w, workbuf, worksz,
@@ -3449,8 +3506,7 @@ static void aa_run_check(void)
         book_index_each(aa_check_ebook, &books, &aa_book_text);
         if (!aa_chk_ebook)
         {
-            aa_note("Not in the library. If it is new, update the library "
-                    "first");
+            aa_note("%s", str(LANG_ART_CHECK_MISSING_TRACK));
             goto out;
         }
         person = art_name_hash(aa_chk_person);
@@ -3459,15 +3515,15 @@ static void aa_run_check(void)
         goto out;
 
     if (!ram)
-        aa_note("\nDatabase not in RAM: pictures%s not checked",
-                kind == 1 ? " and book covers" : "");
+        aa_note("\n%s", str(kind == 1 ? LANG_ART_CHECK_BOOKS_NO_RAM :
+                                         LANG_ART_CHECK_NO_RAM));
     else if (!person)
-        aa_note("\nNo %s tag, so no picture", kind == 1 || aa_chk_ebook
-                ? "author" : "album artist");
+        aa_note("\n%s", str(kind == 1 || aa_chk_ebook ?
+                LANG_ART_CHECK_NO_AUTHOR_TAG : LANG_ART_CHECK_NO_ARTIST_TAG));
     else
     {
-        aa_note("\n%s: %s", kind == 1 || aa_chk_ebook ? "AUTHOR"
-                : "ARTIST", aa_chk_person);
+        aa_note("\n%s: %s", str(kind == 1 || aa_chk_ebook ?
+                LANG_AUTHOR : LANG_ID3_ARTIST), aa_chk_person);
         aa_only_person = person;
         aa_check_person(workbuf, worksz, &aborted);
     }
@@ -3476,13 +3532,12 @@ out:
     cpu_boost(false);
     cache_busy = false;
     if (aborted)
-        aa_note(aa_itunes_state == AA_ITUNES_FAILED
-                ? "\nStopped: iTunes artwork index unavailable."
-                : "\nStopped: the disk was needed elsewhere");
+        aa_note("\n%s", str(aa_itunes_state == AA_ITUNES_FAILED
+                ? LANG_ART_CHECK_STOPPED_ITUNES : LANG_ART_CHECK_STOPPED_DISK));
     else if (aa_io_failed)
-        aa_note("\nArtwork could not be saved.");
+        aa_note("\n%s", str(LANG_ART_CHECK_SAVE_FAILED));
     else if (aa_chk_track[0] || aa_chk_ebook)
-        aa_note("\nNow Playing updates on the next track.");
+        aa_note("\n%s", str(LANG_ART_CHECK_NEXT_TRACK));
     itunes_art_close();
     aa_stamps = NULL;
     aa_visited = NULL;
@@ -3794,6 +3849,27 @@ static unsigned artist_file_hash(const struct aa_src *src)
     return hash ^ (unsigned)src->emb_pos ^ (unsigned)src->emb_size;
 }
 
+static bool aa_decode_tile(const struct aa_src *source, int dim, void *pixels,
+                           void *scratch, size_t bytes)
+{
+    struct bitmap bm;
+    int w = dim, h = dim;
+    bool ok = aa_read_source(source, &bm, FORMAT_NATIVE | FORMAT_RETURN_SIZE,
+                             dim, dim, scratch, bytes) > 0;
+    if (ok && !aa_cover_dim(bm.width, bm.height, dim, &w, &h))
+        w = h = dim;
+    ok = ok && aa_read_source(source, &bm,
+                              FORMAT_NATIVE | FORMAT_RESIZE | FORMAT_DITHER,
+                              w, h, scratch, bytes) > 0 &&
+              bm.width >= dim && bm.height >= dim;
+    if (ok)
+    {
+        aa_crop_center(scratch, bm.width, bm.height, dim);
+        memcpy(pixels, scratch, dim * dim * sizeof(fb_data));
+    }
+    return ok;
+}
+
 static bool artist_decode(const struct aa_src *source, int dim)
 {
     size_t bytes = BM_SCALED_SIZE(ARTIST_TILE_EDGE * ART_CACHE_COVER_MAX_ASPECT,
@@ -3803,47 +3879,66 @@ static bool artist_decode(const struct aa_src *source, int dim)
     if (handle <= 0)
         return false;
     void *scratch = core_get_data_pinned(handle);
-    struct bitmap bm;
-    int w = dim, h = dim;
-    bool ok = aa_read_source(source, &bm, FORMAT_NATIVE | FORMAT_RETURN_SIZE,
-                             dim, dim, scratch, bytes) > 0;
-    if (ok && !aa_cover_dim(bm.width, bm.height, dim, &w, &h))
-        w = h = dim;
-    ok = ok && aa_read_source(source, &bm, FORMAT_NATIVE | FORMAT_RESIZE | FORMAT_DITHER,
-                              w, h, scratch, bytes) > 0 &&
-              bm.width >= dim && bm.height >= dim;
-    if (ok)
-    {
-        aa_crop_center(scratch, bm.width, bm.height, dim);
-        memcpy(artist_work, scratch, dim * dim * sizeof(fb_data));
-    }
+    bool ok = aa_decode_tile(source, dim, artist_work, scratch, bytes);
     core_put_data_pinned(scratch);
     core_free(handle);
     return ok;
 }
 
-static bool artist_album_tile(const char *path, int dim)
+static bool aa_album_tile(const char *path, int dim, void *pixels)
 {
-    bool ok = false;
     int preferred = -1;
     for (unsigned i = 0; i < ART_CACHE_NUM_SIZES; ++i)
         if (art_sizes[i].layout == AA_ROWS && art_sizes[i].dim >= dim &&
             (preferred < 0 || art_sizes[i].dim < art_sizes[preferred].dim))
             preferred = i;
     unsigned key = art_cache_track_key(path);
-    if (preferred >= 0 && key)
+    if (preferred < 0 || !key)
+        return false;
+
+    char file[MAX_PATH];
+    art_cache_thumb_path(key, preferred, file, sizeof(file));
+    int fd = open(file, O_RDONLY);
+    if (fd < 0)
+        return false;
+    struct bitmap bm = {
+        .data = pixels, .width = dim, .height = dim, .format = FORMAT_NATIVE,
+    };
+    bool ok = art_cache_load_aat(fd, &bm, dim * dim * sizeof(fb_data),
+                                 NULL) > 0;
+    close(fd);
+    return ok;
+}
+
+bool art_cache_load_track_tile(const char *path, int dim, void *pixels)
+{
+    if (aa_album_tile(path, dim, pixels))
+        return true;
+
+    /* A mix may be browsed before the library's full art pass has run. */
+    struct albumart_source src;
+    if (!get_metadata(&aa_id3, -1, path) ||
+        !albumart_find_source(&aa_id3, AA_PREFER_IMAGE_FILE, false, &src) ||
+        src.kind == AA_SOURCE_CACHE)
+        return false;
+
+    struct aa_src source = {.path = src.path, .emb_pos = -1};
+    if (src.kind == AA_SOURCE_EMBEDDED)
     {
-        char file[MAX_PATH];
-        art_cache_thumb_path(key, preferred, file, sizeof(file));
-        int fd = open(file, O_RDONLY);
-        if (fd >= 0)
-        {
-            struct bitmap bm = { .data = (unsigned char *)artist_work,
-                                 .width = dim, .height = dim, .format = FORMAT_NATIVE };
-            ok = art_cache_load_aat(fd, &bm, sizeof(artist_work), NULL) > 0;
-            close(fd);
-        }
+        source.emb_pos = src.pos;
+        source.emb_size = src.size;
+        source.emb_flags = aa_id3.albumart.type;
     }
+    size_t bytes = BM_SCALED_SIZE(dim * ART_CACHE_COVER_MAX_ASPECT,
+                                 dim, FORMAT_NATIVE, 0)
+                   + IMAGE_DECODE_OVERHEAD;
+    int handle = core_alloc_free_space(bytes);
+    if (handle <= 0)
+        return false;
+    void *scratch = core_get_data_pinned(handle);
+    bool ok = aa_decode_tile(&source, dim, pixels, scratch, bytes);
+    core_put_data_pinned(scratch);
+    core_free(handle);
     return ok;
 }
 
@@ -3922,7 +4017,8 @@ static bool artist_build_tile(const struct artist_tile_job *job)
 #endif
     }
     else
-        ok = artist_decode(&source, dim) || (*first && artist_album_tile(first, dim));
+        ok = artist_decode(&source, dim) ||
+             (*first && aa_album_tile(first, dim, artist_work));
     if (ok)
         artist_disk_write(file, hash, bytes);
     return ok;
@@ -4106,7 +4202,8 @@ void art_cache_init(void)
      * peak declared to bg_task is both. A format bump needs nothing here: the
      * stamp file carries the format as its version, so aa_read_marks() finds
      * no marks, the task is stale, and the pass purges. */
-    art_cache_task.work_bytes = aa_work_bytes() + AA_TABLE_BYTES;
+    art_cache_task.work_bytes = aa_work_bytes() + AA_TABLE_BYTES +
+        2 * (BUFLIB_ALLOC_OVERHEAD + sizeof(intptr_t));
 
     bg_task_init(&art_cache_task);
 

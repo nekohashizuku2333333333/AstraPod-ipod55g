@@ -27,6 +27,12 @@
 #include "system.h"
 #include "button.h"
 #include "button_chord.h"
+#ifdef HAVE_MIKEY_REMOTE
+#include "inline-remote-poweroff.h"
+#endif
+#if defined(IPOD_6G) && defined(ASTRAPOD_ROCK_COMPAT) && !defined(SIMULATOR)
+#include "ghost-volume-trace.h"
+#endif
 #include "button_usb_remote.h"
 #include "kernel.h"
 #include "thread.h"
@@ -54,6 +60,7 @@
 #endif
 
 static long lastbtn;   /* Last valid button status */
+static long down_tick; /* When the buttons in lastbtn were first read down */
 static long last_read; /* Last button status, for debouncing/filtering */
 static bool flipped;  /* buttons can be flipped to match the LCD flip */
 
@@ -165,7 +172,14 @@ static void check_audio_peripheral_state(void)
 /* disabled function is shared between Main & Remote LCDs */
 static bool filter_first_keypress_disabled(int button, int data)
 {
-    button_queue_try_post(button, data);
+#ifdef HAVE_WHEEL_DETENT_MODE
+    /* A queued wheel detent must not discard a physical key's down edge. */
+    const int keys = BUTTON_SELECT | BUTTON_MENU | BUTTON_PLAY;
+    if (button && !(button & ~keys))
+        button_queue_post(button, data);
+    else
+#endif
+        button_queue_try_post(button, data);
     return false;
 }
 
@@ -285,6 +299,7 @@ static void button_tick(void)
             /* normal keypress */
             if ( btn != lastbtn )
             {
+                down_tick = current_tick;
 #ifdef HAVE_WHEEL_WPS_CHORD
                 /* Give the other key 60 ms from the debounced first down.
                  * A chord can otherwise commit an action on its first key. */
@@ -336,12 +351,20 @@ static void button_tick(void)
 
 #ifdef HAVE_SW_POWEROFF
                         repeat_count++;
+#if defined(IPOD_6G) && defined(ASTRAPOD_ROCK_COMPAT) && !defined(SIMULATOR)
+                        if (enable_sw_poweroff && !chord_blocks_poweroff &&
+                            repeat_count == POWEROFF_COUNT + 1)
+                            ghost_volume_poweroff_key(btn, repeat_count);
+#endif
                         /* Send a SYS_POWEROFF event if we have a device
                            which doesn't shut down easily with the OFF
                            key */
 
                         if (enable_sw_poweroff &&
                             !chord_blocks_poweroff &&
+#ifdef HAVE_MIKEY_REMOTE
+                            !inline_remote_blocks_poweroff(btn) &&
+#endif
                             (btn & POWEROFF_BUTTON
 #ifdef RC_POWEROFF_BUTTON
                                     || btn == RC_POWEROFF_BUTTON
@@ -654,6 +677,11 @@ static int button_read(int *data)
 int button_status(void)
 {
     return lastbtn;
+}
+
+long button_down_tick(void)
+{
+    return down_tick;
 }
 
 #ifdef HAVE_BUTTON_DATA

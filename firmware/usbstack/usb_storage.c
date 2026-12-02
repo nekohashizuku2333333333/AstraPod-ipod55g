@@ -32,6 +32,7 @@
 #include "audio.h"
 #include "usb_storage.h"
 #include "usb_log.h"
+#include "usb_handoff_bus.h"
 #include "usb.h"
 #if CONFIG_RTC
 #include "timefuncs.h"
@@ -529,7 +530,7 @@ static void usb_storage_init(void)
 
 /* Primes the rx endpoint for the first command, which then waits in
  * WAITING_FOR_STORAGE until Rockbox has handed the storage over. */
-static void start_receiving_commands(void)
+static int start_receiving_commands(void)
 {
     /* prime rx endpoint. We only need room for commands */
     state = WAITING_FOR_COMMAND;
@@ -551,7 +552,7 @@ static void start_receiving_commands(void)
      * be the first allocation -- see usb_storage_alloc_buffers(). */
     usb_storage_alloc_buffers();
 #endif
-    usb_drv_recv_nonblocking(EP_OUT, cbw_buffer, MAX_CBW_SIZE);
+    return usb_drv_recv_nonblocking(EP_OUT, cbw_buffer, MAX_CBW_SIZE);
 }
 
 static bool receiving_commands(void)
@@ -563,12 +564,24 @@ static bool receiving_commands(void)
 #endif
 }
 
+#ifdef HAVE_USB_HANDOFF_TRACE
+static bool trace_first_command, trace_first_reply;
+#endif
+
 static int usb_storage_init_connection(void)
 {
     logf("ums: set config");
+#ifdef HAVE_USB_HANDOFF_TRACE
+    trace_first_command = trace_first_reply = true;
+#endif
     state = WAITING_FOR_COMMAND;
     /* the buffers exist from boot, so the endpoint can be primed at once */
+#ifdef HAVE_USB_HANDOFF_TRACE
+    int result = start_receiving_commands();
+    usb_handoff_bus_arm(EP_OUT, result);
+#else
     start_receiving_commands();
+#endif
 
     int i;
     for(i=0;i<storage_num_drives();i++) {
@@ -704,6 +717,12 @@ static void usb_storage_transfer_complete(int ep,int dir,int status,int length)
             }
             break;
         case WAITING_FOR_COMMAND:
+#ifdef HAVE_USB_HANDOFF_TRACE
+            if (dir == USB_DIR_OUT && trace_first_command)
+                usb_handoff_bus_out(status, length,
+                    status == 0 && length >= (int)sizeof(cbw->signature)
+                    ? letoh32(cbw->signature) : 0);
+#endif
             if(dir==USB_DIR_IN) {
                 logf("IN received in WAITING_FOR_COMMAND");
             }
@@ -1529,6 +1548,13 @@ static void handle_scsi_ready(struct command_block_wrapper* cbw)
  * OUT endpoint is not rearmed until this CBW has received its CSW. */
 static void handle_scsi(struct command_block_wrapper* cbw)
 {
+#ifdef HAVE_USB_HANDOFF_TRACE
+    if(trace_first_command && letoh32(cbw->signature) == CBW_SIGNATURE)
+    {
+        trace_first_command = false;
+        usb_handoff_trace_command(cbw->command_block[0]);
+    }
+#endif
     /* After an eject the player owns the disk and every drive answers
      * "medium not present" without touching it, so nothing is held back. */
     if(!usb_exclusive_storage()
@@ -1621,6 +1647,13 @@ static void receive_block_data(void *data,int size)
 
 static void send_csw(int status)
 {
+#ifdef HAVE_USB_HANDOFF_TRACE
+    if(trace_first_reply)
+    {
+        trace_first_reply = false;
+        usb_handoff_trace_reply(status);
+    }
+#endif
     tb.csw->signature = htole32(CSW_SIGNATURE);
     tb.csw->tag = cur_cmd.tag;
     tb.csw->data_residue = htole32(cur_cmd.data_residue);

@@ -3,74 +3,10 @@
  *
  * System > Agents: the herdr agent dashboard and remote, over PodLink.
  *
- * AstraPod-Desktop runs HerdRemote, which sends HerdRemote v1 messages
- * (docs/podbox/herdremote-protocol.md) describing herdr's workspaces, the
- * tabs and agents of the one the player subscribes to, the last lines of
- * one pane, and any choice question an agent is asking. This screen keeps
- * that picture in herdremote_model.c and sends back focus, key and answer
- * commands. Two views are the top level, spaces and usage; two more lie
- * under spaces; and a question opens over any of them:
- *
- *   spaces    workspaces with their agent counts. The wheel moves and the
- *             computer's focus follows it (fw); SELECT enters the
- *             workspace, focusing it; LEFT and RIGHT go to usage
- *   usage     each AI service's limits, tokens and cost, drawn by this file
- *             over an empty list; RIGHT goes back to spaces. The other keys
- *             type on the computer: LEFT Backspace (once per press and per
- *             repeat), the wheel the Left and Right arrows (Ctrl with
- *             them, a word at a time, when it turns fast), SELECT Enter.
- *             Taps made while one is on its way go together, with a count
- *   agents    one tab's agents, each with its last activity under it; the
- *             title names the tab. The focus follows the wheel (fp);
- *             SELECT opens the agent's detail; LEFT and RIGHT go to the tab
- *             before or after, focusing it (ft)
- *   detail    the agent's work, as the computer reads it from the pane
- *             (det, D) and this file draws it: its name and state with the
- *             time in it, what it is on (the terminal title, scrolled when
- *             long), what is typed in its input box with the cursor, in a
- *             window of five lines that follows the cursor, its live
- *             working line, its latest message to the user, wrapped, and
- *             its last tool steps, which give way when the message needs
- *             the room. DETAIL-DESIGN.md (beside the task cards) is the
- *             page's specification. The keys type as in usage, once the
- *             pane is focused (fp)
- *   question  the question and its options; SELECT answers
- *
- * A question pops up as it arrives, over whichever view is open, once Play
- * is up and its result in; answering
- * or dismissing it goes back there. A dismissed question does not pop up
- * again, but the alert row at the top of the spaces and agents views still
- * opens it. MENU returns one page at a time. The first tab is the space's
- * landing page. MENU on the workspace list leaves Agents and offers USB
- * Disk Mode consent again after teardown.
- * Holding MENU opens the quick screen. Focus sent for
- * the wheel, a tab, a workspace or the detail says nothing when it works
- * and its reason in the band when it fails.
- *
- * The list is drawn again only for what changes it: a wheel step draws it
- * as it moves, and a message does when it alters a row, the title or the
- * usage or detail view. A focus result, a tick, a voice state or a W that
- * only moved the computer's focus draws nothing.
- *
- * Play held talks to the computer, in every view: its press sends vd with
- * the selected workspace or pane ("-" in usage), its release vu, and the
- * computer's voice input types what is said. A band at the foot of the list
- * shows the recording and then its result. Held Play does not power off
- * here.
- *
- * The theme draws the rows. The screen is %cs 40, and each row's %Lv is a
- * style letter, an icon letter and the text for the row's right-hand side:
- *   style  r  a row with an icon     q  the same, greyed: it cannot be
- *          h  a line of the question       chosen
- *          n  a note with no icon
- *   icon   w working  b asking  d done  i idle  u unknown  l no link
- *          1-8 an option's number  c x an unticked and a ticked box
- *          s Submit  - none
- * In the agents view %LD is an agent's kind and title over its last
- * activity. A theme that knows none of this shows each row's text alone.
- *
- * The link is polled from this loop between key reads, never waited on: a
- * send that finds the link busy stays in the outbox for the next pass.
+ * The resident PodLink session supplies the dashboard and short replies.
+ * T3 uses a choice-only remote. Legacy pane sessions also expose their
+ * existing computer key bridge. List rows use the native theme, including
+ * optional %Lv right-hand cells and the %LD preview.
  ****************************************************************************/
 
 #include "crumbs.h"
@@ -79,8 +15,12 @@
 #include "config.h"
 #include "kernel.h"
 #include "backlight.h"
+#include "audio.h"
+#include "metadata.h"
+#include "core_alloc.h"
 #include "button.h"
 #include "font.h"
+#include "lang.h"
 #include "rbunicode.h"
 #include "diacritic.h"
 #include "podlink.h"
@@ -94,14 +34,16 @@
 #include "draw/viewport.h"
 #include "draw/screen_access.h"
 #include "draw/text_wrap.h"
+#include "draw/round_rect.h"
 #include "widgets/list.h"
 #include "ui/frame.h"
 #include "ui/native_theme_runtime.h"
 #include "ui/scene.h"
+#include "ui/motion_schedule.h"
+#include "ui/sheet.h"
 #include "ui/statusbar.h"
 #include "widgets/splash.h"
 #include "widgets/dialog.h"
-#include "widgets/keyboard.h"
 #include "settings/settings.h"
 #include "system/shutdown.h"
 #include "system/activity.h"
@@ -109,6 +51,9 @@
 #include "herdremote_model.h"
 #include "detail_layout.h"
 #include "agents_screen.h"
+#include "agents_background.h"
+#include "screens/playback/cider.h"
+#include "screens/playback/cider_wps.h"
 #include "screens/playback/quick_screen.h"
 
 enum view { VIEW_SPACES, VIEW_AGENTS, VIEW_DETAIL, VIEW_QUESTION, VIEW_USAGE,
@@ -126,6 +71,13 @@ enum row_kind {
     ROW_SUBMIT,     /* a multi-select question's Submit */
     ROW_EMPTY,
     ROW_ACTION,
+    ROW_FILTER,
+    ROW_USAGE,
+    ROW_DISMISS,
+    ROW_ANSWER_PENDING,
+    ROW_VOICE,
+    ROW_OPEN_COMPUTER,
+    ROW_RETRY,
 };
 
 /* id is the workspace or pane a row stands for, copied when the rows are
@@ -139,8 +91,8 @@ struct row {
 
 #define MAX_ROWS   64
 #define TEXT_ROWS  24
-#define OUTBOX     6
-#define T3_INPUT_BYTES 1024
+#define KEYBAR     20
+#define OUTBOX     10
 #define SILENCE    (6 * HZ)
 
 static struct hr_model model;
@@ -160,7 +112,33 @@ static char detail_pane[16];    /* the pane the detail view shows */
 static struct hr_agent detail_agent;    /* that agent, as last listed */
 static bool detail_ready;       /* its fp has succeeded, so keys may go */
 static long actions_until;
+static bool modal_open;
+static int agents_body_font = FONT_UI;
+/* The theme's title, list and small faces, loaded while Agents is open:
+ * the detail and Usage panels draw in them, not in the UI font */
+static int agents_title_font = FONT_UI, agents_list_font = FONT_UI;
+static int agents_small_font = FONT_UI;
+static enum view detail_from;   /* the list the detail view opened from */
 static int action_choice;
+static struct hr_action confirm_action;
+static int action_row;
+static bool confirm_selected;
+static int alert_choice;
+static long alert_at;
+static bool alert_direction_ready;
+static bool question_resolving;
+static long question_next_until;
+static bool select_down, select_held, select_remote;
+static long select_at;
+static enum view select_view;
+static long focus_at;
+static long detail_wheel_at;
+static bool filter_loading, received_projects;
+static bool dashboard_status_pending;
+static long dashboard_refresh_at;
+static bool detail_new;
+static volatile bool agents_foreground;
+static bool agents_visited, shortcut_entry;
 static char action_req[8];
 static long action_until;
 static long detail_at;          /* when the last D came: its age counts on */
@@ -179,23 +157,23 @@ static char question_id[12], question_saved_detail[16];
 static char question_agent[44], question_tab[44], question_line[124];
 static int question_choice;
 static bool question_custom, question_closing;
-static char t3_input[T3_INPUT_BYTES + 1];
 static char question_pane[16];  /* the pane the question view answers */
 static enum view question_from; /* the view to go back to, on which row */
 static struct row question_from_row;
 static struct hr_popped popped; /* the questions that have popped up */
 
-static char outbox[OUTBOX][T3_INPUT_BYTES + 32];
+static char outbox[OUTBOX][80];
 static int nout;
 static unsigned int next_req = 1;
 static char pending_req[8];     /* the answer awaiting its result */
 static bool pending_answer;
 static long pending_until;
-/* Focus follows the wheel: the selected workspace (fw) or pane (fp) is
- * focused on the computer as soon as the wheel moves. One fw, fp or ft is
- * out at a time, and says nothing unless it fails; the wheel moving
- * meanwhile leaves only its latest row wanted, sent when the result comes.
- * A row the last request already focused is not sent again. */
+/* Focus follows the wheel for herdr: the selected workspace (fw) or pane
+ * (fp) is focused on the computer as soon as the wheel moves. A T3 thread
+ * is focused once, when SELECT opens it. One fw, fp or ft is out at a time,
+ * and says nothing unless it fails; the wheel moving meanwhile leaves only
+ * its latest row wanted, sent when the result comes. A row the last
+ * request already focused is not sent again. */
 #define FOCUS_REPLY (8 * HZ)
 static char focus_want[16];     /* the row to focus next; "" for none */
 static char focus_done[16];     /* the row the last fw or fp was for */
@@ -203,7 +181,7 @@ static char focus_req[8];       /* the fw, fp or ft awaiting its result */
 static long focus_until;
 static bool focus_for_detail;   /* that request is the detail view's fp */
 static long last_message;
-static bool was_connected;
+static bool was_connected, link_seen;
 _Static_assert(sizeof(struct hr_model) <= 32 * 1024, "Agents model cache budget");
 static bool cache_valid;
 static uint32_t cache_generation;
@@ -224,13 +202,13 @@ static unsigned long native_play_at;
 _Static_assert(sizeof(struct detail_layout) <= 6400, "Detail layout cache budget");
 static struct detail_layout detail_layout;
 static int detail_body_y, detail_body_avail;
-static int usage_scroll, detail_scroll, detail_scroll_max, detail_page_lines;
+static int detail_scroll, detail_scroll_max;
 static struct row usage_from;   /* the spaces row to go back to */
 
 /* Hold to talk: the band at the foot of the list, while it is wanted */
 #define TALK_REPLY  (8 * HZ)    /* how long vd and vu wait for their R */
 #define TALK_BAND   30          /* the band's height in pixels */
-static bool talk_remote, talk_discarded;
+static bool talk_remote, talk_discarded, talk_select, talk_toggle;
 static bool talk_held;          /* vd sent, with vu/vc still to come */
 static long talk_since;         /* when the recording began, for its count */
 static char talk_req[8];        /* the vd/vu/vc awaiting its result */
@@ -253,10 +231,36 @@ static struct hr_wheel wheel;
 
 static void talk_result(const char *text, bool failed);
 static bool take_talk_result(void);
+bool agents_fruit_nav(void)
+{
+    return ui_wheel_navigation();
+}
+
+static bool is_t3(const char *id);
+
+static bool t3_mode(void)
+{
+    return model.mode == HR_MODE_T3;
+}
 
 static bool is_t3(const char *id)
 {
     return !strncmp(id, "t3", 2);
+}
+
+/* T3's first page lists the threads of every project, as sub t3 sends
+ * them, when the daemon offers it (TL); an older daemon lists projects */
+#define T3_THREADS "t3"
+static bool t3_flat(void)
+{
+    return t3_mode() && model.thread_list;
+}
+
+/* The page shows T3 threads: a project's, or the list across projects */
+static bool threads_view(void)
+{
+    return (view == VIEW_AGENTS && is_t3(space_id)) ||
+           (view == VIEW_SPACES && t3_flat());
 }
 
 static bool take_action_result(void)
@@ -274,14 +278,22 @@ static void background_link(const struct podlink_message *m)
 {
     if (m->type == PODLINK_CLOSE)
     {
+        agents_background_disconnected();
         cache_valid = false;
         return;
     }
     if (!cache_valid || m->type != PODLINK_TEXT || !m->length ||
         m->data[0] == 'D')
         return;
+    enum hr_mode mode = model.mode;
     int type = hr_model_apply(&model, (const char *)m->data, m->length);
-    if (type) last_message = current_tick;
+    if (type == 'M' && mode != model.mode)
+        agents_visited = false;
+    if (type)
+    {
+        last_message = current_tick;
+        agents_background_update(&model, type, false);
+    }
     if (type == 'U') usage_at = current_tick;
     if (type == 'V' && talk_discarded && !talk_failed)
         model.voice = 0;
@@ -311,6 +323,37 @@ static void background_link(const struct podlink_message *m)
 }
 
 
+/* The resident registry owns incoming frames when no foreground client
+ * is attached. Its reset and receive callbacks run serially on that worker. */
+bool agents_background_foreground(void)
+{
+    return agents_foreground;
+}
+
+void agents_background_reset_model(void)
+{
+    if (agents_foreground)
+        return;
+    cache_valid = false;
+    was_connected = false;
+}
+
+bool agents_background_receive(const struct podlink_message *m)
+{
+    if (agents_foreground || m->type != PODLINK_TEXT || !m->length ||
+        !strchr("HMWSTQXE", m->data[0]))
+        return false;
+    if (!cache_valid)
+    {
+        hr_model_reset(&model);
+        cache_valid = true;
+        agents_visited = false;
+        was_connected = true;
+    }
+    background_link(m);
+    return true;
+}
+
 /* A free outbox slot, or NULL while the link is wedged (the user can press
  * again) */
 static char *outbox_slot(void)
@@ -325,16 +368,16 @@ static void take_req(char *req, size_t size)
 }
 
 /* Queue a command that the daemon answers with R: "<name>\t<req>\t<args>" */
-static void queue_request(const char *name, const char *args, const char *text)
+static bool queue_request(const char *name, const char *args)
 {
     char *slot = outbox_slot();
     if (!slot)
-        return;
+        return false;
     take_req(pending_req, sizeof pending_req);
     /* An answer waits up to five seconds for the pane to change */
     pending_until = current_tick + 8 * HZ;
-    snprintf(slot, sizeof outbox[0], "%s\t%s\t%s%s%s",
-             name, pending_req, args, text ? "\t" : "", text ? text : "");
+    snprintf(slot, sizeof outbox[0], "%s\t%s\t%s", name, pending_req, args);
+    return true;
 }
 
 /* Queue fw, fp or ft, whose success is silent */
@@ -374,6 +417,17 @@ static void subscribe_detail(const char *pane)
     char *slot = outbox_slot();
     if (slot)
         snprintf(slot, sizeof outbox[0], "det\t%s", pane[0] ? pane : "-");
+}
+
+static void queue_handshake(void)
+{
+    if (nout > OUTBOX - 4 - (talk_held ? 1 : 0))
+        return;
+    strcpy(outbox_slot(), "hr\t1");
+    strcpy(outbox_slot(), "tc\t1");
+    strcpy(outbox_slot(), "tc\t2");
+    strcpy(outbox_slot(), "qx\t1");
+    agents_background_handshake_sent();
 }
 
 static void flush_outbox(void)
@@ -461,10 +515,11 @@ static const char *status_word(char status)
 {
     switch (status)
     {
-        case 'w': return "working";
-        case 'b': return "asking";
-        case 'd': return "done";
-        case 'i': return "idle";
+        case 'w': return str(LANG_AGENTS_WORKING);
+        case 'f': return str(LANG_AGENTS_FAILED);
+        case 'b': return str(LANG_AGENTS_ASKING);
+        case 'd': return str(LANG_AGENTS_DONE);
+        case 'i': return str(LANG_AGENTS_IDLE);
         default:  return "";
     }
 }
@@ -473,13 +528,29 @@ static const char *status_word(char status)
  * and how many agents are in it */
 static char space_state(const struct hr_workspace *w, char *buf, size_t size)
 {
+    if ((w->tab1 == 'f' || w->other == 'f') &&
+        w->tab1 != 'b' && w->other != 'b')
+    {
+        strlcpy(buf, str(LANG_AGENTS_ERR), size);
+        return 'f';
+    }
     static const char order[] = "bwdi";
     const unsigned char count[] = { w->waiting, w->working, w->done,
                                     w->idle };
     for (int i = 0; i < 4; i++)
         if (count[i])
         {
-            snprintf(buf, size, "%u %s", count[i], status_word(order[i]));
+            if (is_t3(w->id))
+            {
+                if (i < 2)
+                    snprintf(buf, size, "%u %s", count[i],
+                             str(i ? LANG_AGENTS_RUN : LANG_AGENTS_ASK));
+                else
+                    strlcpy(buf, i == 2 ? (const char *)str(LANG_AGENTS_DONE)
+                                        : "", size);
+            }
+            else
+                snprintf(buf, size, "%u %s", count[i], status_word(order[i]));
             return order[i];
         }
     buf[0] = '\0';
@@ -497,6 +568,8 @@ enum dot {
     DOT_NONE,
     DOT_ASKING,         /* red, blinking */
     DOT_WORKING,        /* green, breathing */
+    DOT_FAILED,
+    DOT_FAILED_ELSEWHERE,
     DOT_ASKING_ELSEWHERE,   /* in another tab: red, a … badge */
     DOT_WORKING_ELSEWHERE,  /* in another tab: green, a … badge */
     DOT_DONE,           /* herdr's teal dot */
@@ -525,10 +598,14 @@ static enum dot row_dot(int item)
         const struct hr_workspace *w = &model.ws[r->index];
         if (w->tab1 == 'b')
             return DOT_ASKING;
-        if (w->tab1 == 'w')
-            return DOT_WORKING;
         if (w->other == 'b')
             return DOT_ASKING_ELSEWHERE;
+        if (w->tab1 == 'f')
+            return DOT_FAILED;
+        if (w->other == 'f')
+            return DOT_FAILED_ELSEWHERE;
+        if (w->tab1 == 'w')
+            return DOT_WORKING;
         if (w->other == 'w')
             return DOT_WORKING_ELSEWHERE;
         return rest_dot(w->tab1, w->other);
@@ -537,12 +614,14 @@ static enum dot row_dot(int item)
     {
         char state = agent_state(&model.agents[r->index]);
         return state == 'b' ? DOT_ASKING : state == 'w' ? DOT_WORKING :
+               state == 'f' ? DOT_FAILED :
                rest_dot(state, state);
     }
-    return DOT_NONE;
+    return r->kind == ROW_ALERT ? DOT_ASKING : DOT_NONE;
 }
 
 /* catppuccin-latte, the palette herdr is set to on the computer */
+#define DOT_CORAL   LCD_RGBPACK(224, 79, 51)
 #define DOT_RED     LCD_RGBPACK(210, 15, 57)
 #define DOT_GREEN   LCD_RGBPACK(64, 160, 43)
 #define DOT_TEAL    LCD_RGBPACK(23, 146, 153)
@@ -561,9 +640,9 @@ static const unsigned char breath[ANIM_STEPS] = {
 static int dot_strength(enum dot dot)
 {
     long frame = current_tick / ANIM_TICKS;
-    if (dot == DOT_WORKING)
+    if (dot == DOT_WORKING || dot == DOT_WORKING_ELSEWHERE)
         return breath[frame % ANIM_STEPS];
-    if (dot == DOT_ASKING)
+    if (dot == DOT_ASKING || dot == DOT_ASKING_ELSEWHERE)
         return frame % 10 < 6 ? 255 : 0;     /* 0.6 s on, 0.4 s off */
     return 255;
 }
@@ -651,6 +730,7 @@ static int dot_shape(enum dot dot)
     {
         case DOT_IDLE:              return SHAPE_RING;
         case DOT_UNKNOWN:           return SHAPE_SMALL;
+        case DOT_FAILED_ELSEWHERE:
         case DOT_ASKING_ELSEWHERE:
         case DOT_WORKING_ELSEWHERE: return SHAPE_BADGE;
         default:                    return SHAPE_DISC;
@@ -661,6 +741,8 @@ static unsigned dot_colour(enum dot dot)
 {
     switch (dot)
     {
+        case DOT_FAILED:
+        case DOT_FAILED_ELSEWHERE: return DOT_CORAL;
         case DOT_ASKING:
         case DOT_ASKING_ELSEWHERE:  return DOT_RED;
         case DOT_DONE:              return DOT_TEAL;
@@ -704,6 +786,13 @@ static bool draw_dot(int item, void *data, struct screen *display,
                                ox, oy, size, size);
     display->set_foreground(dot_colour(dot));
     display->alpha_bitmap_part(fill, 0, 0, size, ox, oy, size, size);
+    if ((dot == DOT_FAILED || dot == DOT_FAILED_ELSEWHERE) && size >= 12)
+    {
+        int x = ox + size / 2, y = oy + size / 2;
+        display->set_foreground(DOT_HALO);
+        display->vline(x, y - 3, y);
+        display->drawpixel(x, y + 2);
+    }
     return true;
 }
 
@@ -715,7 +804,8 @@ static bool animating(struct gui_synclist *list)
     for (int i = top; i < top + lines && i < nrows; i++)
     {
         enum dot dot = row_dot(i);
-        if (dot == DOT_ASKING || dot == DOT_WORKING)
+        if (dot == DOT_ASKING || dot == DOT_WORKING ||
+            dot == DOT_ASKING_ELSEWHERE || dot == DOT_WORKING_ELSEWHERE)
             return true;
     }
     return false;
@@ -753,10 +843,10 @@ static const char *option_parts(const struct hr_option *o, bool *ticked,
  * does not scroll. The numeric battery display leaves a narrower cell. */
 #define TITLE_CELL  124
 
-static int text_px(const char *text)
+static int text_px_in(const char *text, int font)
 {
     int w, h;
-    font_getstringsize((const unsigned char *)text, &w, &h, FONT_UI);
+    font_getstringsize((const unsigned char *)text, &w, &h, font);
     return w;
 }
 
@@ -764,16 +854,17 @@ static int text_px(const char *text)
  * stays in the row's text, which scrolls when selected */
 static bool fits_right(const char *text)
 {
-    return text_px(text) <= RIGHT_CELL;
+    return text_px_in(text, agents_list_font) <= RIGHT_CELL;
 }
 
-/* Cut text to width on a character boundary and end it with an ellipsis,
- * when it is wider. The selected row is left whole: it scrolls. */
-static const char *fit(char *buf, size_t size, const char *text, int width)
+/* Cut text to width in font on a character boundary and end it with an
+ * ellipsis, when it is wider */
+static const char *fit_in(char *buf, size_t size, const char *text, int width,
+                          int font)
 {
     if (text != buf)
         snprintf(buf, size, "%s", text);
-    if (text_px(buf) <= width)
+    if (text_px_in(buf, font) <= width)
         return buf;
     size_t len = strlen(buf);
     while (len > 0)
@@ -784,53 +875,89 @@ static const char *fit(char *buf, size_t size, const char *text, int width)
         if (len + 4 > size)
             continue;
         strcpy(buf + len, "…");
-        if (text_px(buf) <= width)
+        if (text_px_in(buf, font) <= width)
             break;
     }
     return buf;
 }
 
+/* fit_in, measured in the UI font. The selected row is left whole: it
+ * scrolls. */
+static const char *fit(char *buf, size_t size, const char *text, int width)
+{
+    return fit_in(buf, size, text, width, FONT_UI);
+}
+
 /* What is wrong with the link or the data, or NULL when nothing is */
+static bool link_stale(void)
+{
+    return model.hello && TIME_AFTER(current_tick, last_message + SILENCE);
+}
+
+static bool t3_unavailable(void)
+{
+    return model.t3_health_known && !model.t3_ok;
+}
+
 static const char *trouble(char *buf, size_t size)
 {
     switch (podlink_state())
     {
         case PODLINK_WAIT_USB:
-            return "Connect USB to the computer";
+            return str(link_seen ? LANG_AGENTS_DISCONNECTED
+                                 : LANG_AGENTS_CONNECT_USB);
         case PODLINK_OPENING:
-            return "Start herdremote on the computer";
-        case PODLINK_CONNECTED:
-            break;
-        default:
-            return "Link closed";
+            return str(link_seen ? LANG_AGENTS_DISCONNECTED
+                                 : LANG_AGENTS_NOT_CONNECTED);
+        case PODLINK_CONNECTED: break;
+        default: return str(LANG_AGENTS_DISCONNECTED);
     }
-    if (!model.hello)
-        return "Waiting for herdremote…";
-    if (!model.herdr_ok && !is_t3(space_id))
-        return "herdr is not running";
-    if (TIME_AFTER(current_tick, last_message + SILENCE))
+    if (!model.hello || model.mode == HR_MODE_UNKNOWN)
+        return str(LANG_AGENTS_WAIT_COMPUTER);
+    if (t3_unavailable())
+        return str(LANG_AGENTS_T3_NOT_RUNNING);
+    if (link_stale())
     {
-        snprintf(buf, size, "No update for %ld s",
+        snprintf(buf, size, str(LANG_AGENTS_NO_UPDATE),
                  (current_tick - last_message) / HZ);
         return buf;
     }
-    if (model.herdr_age > 5 && !is_t3(space_id))
-    {
-        snprintf(buf, size, "herdr data %d s old", model.herdr_age);
-        return buf;
-    }
+    if (t3_mode() && !model.workspaces_seen)
+        return str(LANG_AGENTS_CONNECTING_T3);
+    if (model.tick_seen && !model.herdr_ok && model.mode == HR_MODE_HERDR)
+        return str(LANG_AGENTS_SERVICE_STOPPED);
     return NULL;
 }
 
-/* What to do about the trouble, where the computer has to do it */
 static const char *trouble_hint(void)
 {
-    if (podlink_state() == PODLINK_OPENING)
-        return "systemctl --user start herdremote";
-    if (podlink_state() == PODLINK_CONNECTED && model.hello &&
-        !model.herdr_ok && !is_t3(space_id))
-        return "Start herdr on the computer";
+    switch (podlink_state())
+    {
+        case PODLINK_WAIT_USB: return str(LANG_AGENTS_PLUG_HINT);
+        case PODLINK_OPENING: return str(LANG_AGENTS_OPEN_APP);
+        default: break;
+    }
+    if (!model.hello)
+        return str(LANG_AGENTS_CHECK_APP);
+    if (t3_unavailable())
+        return str(LANG_AGENTS_OPEN_T3);
+    if (model.tick_seen && !model.herdr_ok && !t3_mode())
+        return str(LANG_AGENTS_CHECK_APP);
     return NULL;
+}
+
+static bool mutating_ready(void)
+{
+    const char *error = podlink_state() != PODLINK_CONNECTED || !model.hello ?
+        str(LANG_AGENTS_NOT_CONNECTED) :
+        link_stale() ? str(LANG_AGENTS_NO_RESPONSE) :
+        t3_unavailable() ? str(LANG_AGENTS_T3_NOT_RUNNING) : NULL;
+    if (error)
+    {
+        talk_result(error, true);
+        return false;
+    }
+    return true;
 }
 
 static void add_row(int kind, int index)
@@ -875,56 +1002,188 @@ static void join_question(const struct hr_question *q)
     }
 }
 
+static void list_chrome(struct gui_synclist *list)
+{
+    list->empty_title = list->empty_hint = list->footer = NULL;
+    gui_synclist_set_notes(list, threads_view() &&
+                          model.agents_valid && model.nagents > 0);
+    if (view == VIEW_SPACES && t3_flat())
+    {
+        if (model.agents_valid && !strcmp(model.agents_ws, space_id) &&
+            !model.nagents && !model.nquestions)
+        {
+            bool all = !strcmp(space_tab, "all");
+            list->empty_title = str(all ? LANG_AGENTS_NO_THREADS
+                                        : LANG_AGENTS_NO_ACTIVE);
+            list->empty_hint = all ? str(LANG_AGENTS_START_THREAD) :
+                               agents_fruit_nav() ? NULL : str(LANG_AGENTS_PRESS_ALL);
+        }
+        if (t3_unavailable())
+            list->footer = agents_fruit_nav() ? str(LANG_AGENTS_RETRY_EXIT) :
+                           str(LANG_AGENTS_RETRY_USAGE_EXIT);
+        else
+            list->footer = agents_fruit_nav() ? str(LANG_AGENTS_HOLD_VOICE) :
+                           !strcmp(space_tab, "all") ?
+                           str(LANG_AGENTS_FILTER_ACTIVE) :
+                           str(LANG_AGENTS_FILTER_ALL);
+    }
+    else if (view == VIEW_SPACES)
+    {
+        if (!model.nws && !model.nquestions)
+        {
+            static char status[48];
+            if (!link_stale())
+                list->empty_title = trouble(status, sizeof status);
+            if (list->empty_title)
+                list->empty_hint = trouble_hint();
+            else if (model.hello && !link_stale())
+            {
+                list->empty_title = str(t3_mode() ? LANG_AGENTS_NO_T3_PROJECTS
+                                                  : LANG_AGENTS_NO_PROJECTS);
+                if (t3_mode())
+                    list->empty_hint = str(LANG_AGENTS_OPEN_PROJECT);
+            }
+        }
+        if (t3_unavailable())
+            list->footer = agents_fruit_nav() ? str(LANG_AGENTS_RETRY_EXIT) :
+                           str(LANG_AGENTS_RETRY_USAGE_EXIT);
+        else
+            list->footer = agents_fruit_nav() ? str(LANG_AGENTS_USAGE_HOLD_VOICE) :
+                           str(LANG_AGENTS_USAGE_PLAY_VOICE);
+    }
+    else if (view == VIEW_AGENTS && is_t3(space_id) && model.agents_valid &&
+             !model.nagents && !model.nquestions)
+    {
+        bool all = !strcmp(space_tab, "all");
+        list->empty_title = str(all ? LANG_AGENTS_NO_THREADS
+                                    : LANG_AGENTS_NO_ACTIVE);
+        if (!all)
+            list->empty_hint = str(LANG_AGENTS_PRESS_ALL);
+    }
+    else if (view == VIEW_QUESTION)
+        list->footer = str(LANG_AGENTS_CHOOSE_SCROLL_LATER);
+}
+
+static bool preset_action(const struct hr_action *action)
+{
+    return !strncmp(action->id, "reply", 5) &&
+           action->id[5] >= '1' && action->id[5] <= '7' && !action->id[6];
+}
+
+static bool confirm_action_required(const struct hr_action *action)
+{
+    return action->confirm || (is_t3(detail_pane) && !strcmp(action->id, "interrupt"));
+}
+
 static void build_rows(struct gui_synclist *list)
 {
     char buf[48];
+    list_chrome(list);
     nrows = 0;
     if (view == VIEW_USAGE || view == VIEW_DETAIL ||
-        view == VIEW_ALERT || view == VIEW_INPUT || view == VIEW_CONFIRM)
+        view == VIEW_ALERT || view == VIEW_INPUT)
         return;
-    if (view == VIEW_ACTIONS)
+    if (view == VIEW_ACTIONS || view == VIEW_CONFIRM)
     {
+        bool t3 = is_t3(detail_pane);
+        if (hr_model_question_for(&model, detail_pane))
+            add_row(ROW_ANSWER_PENDING, 0);
+        if (agents_fruit_nav())
+            add_row(ROW_VOICE, 0);
         if (model.actions_valid)
-            for (int i = 0; i < model.nactions; i++)
-                add_row(ROW_ACTION, i);
+        {
+            if (!t3)
+            {
+                for (int i = 0; i < model.nactions; i++)
+                    add_row(ROW_ACTION, i);
+            }
+            else
+            {
+                for (int i = 0; i < model.nactions; i++)
+                    if (!strcmp(model.actions[i].id, "interrupt") &&
+                        (agent_state(&detail_agent) == 'w' ||
+                         agent_state(&detail_agent) == 'b'))
+                        add_row(ROW_ACTION, i);
+                add_row(ROW_OPEN_COMPUTER, 0);
+                for (int i = 0; i < model.nactions; i++)
+                    if (preset_action(&model.actions[i]))
+                        add_row(ROW_ACTION, i);
+            }
+        }
         if (!nrows)
             add_row(ROW_EMPTY, 0);
         return;
     }
     if (view != VIEW_QUESTION)
     {
-        if (trouble(buf, sizeof buf))
+        if (!list->empty_title && trouble(buf, sizeof buf))
             add_row(ROW_STATUS, 0);
-        if (trouble_hint())
+        if (!list->empty_title && trouble_hint())
             add_row(ROW_HINT, 0);
         if (model.nquestions)
             add_row(ROW_ALERT, 0);
     }
-    if (view == VIEW_SPACES)
+    if (view == VIEW_SPACES && t3_flat())
     {
-        for (int i = 0; i < model.nws; i++)
-            if (!is_t3(model.ws[i].id))
-                add_row(ROW_SPACE, i);
-        bool header = false;
-        for (int i = 0; i < model.nws; i++)
-        {
-            if (!is_t3(model.ws[i].id))
-                continue;
-            if (!header)
-                add_row(ROW_T3_HEADER, 0);
-            header = true;
-            add_row(ROW_SPACE, i);
-        }
-        if (!model.nws && model.hello && model.herdr_ok)
+        if (agents_fruit_nav())
+            add_row(ROW_FILTER, 0);
+        bool loaded = model.agents_valid && !strcmp(model.agents_ws, space_id);
+        for (int i = 0; loaded && i < model.nagents; i++)
+            add_row(ROW_AGENT, i);
+        if (!list->empty_title && (!loaded || !model.nagents))
             add_row(ROW_EMPTY, 0);
+        if (t3_unavailable() && agents_fruit_nav())
+            add_row(ROW_RETRY, 0);
+        if (agents_fruit_nav())
+            add_row(ROW_USAGE, 0);
+    }
+    else if (view == VIEW_SPACES)
+    {
+        bool legacy = false;
+        for (int i = 0; i < model.nws; i++)
+            if (!is_t3(model.ws[i].id))
+            {
+                add_row(ROW_SPACE, i);
+                legacy = true;
+            }
+        if (legacy)
+            for (int i = 0; i < model.nws; i++)
+                if (is_t3(model.ws[i].id))
+                {
+                    add_row(ROW_T3_HEADER, 0);
+                    break;
+                }
+        static const char priority[] = "bfwdi-";
+        for (const char *state = priority; *state; state++)
+            for (int i = 0; i < model.nws; i++)
+            {
+                const struct hr_workspace *w = &model.ws[i];
+                if (!is_t3(w->id))
+                    continue;
+                char best = '-';
+                for (const char *p = priority; *p; p++)
+                    if (w->tab1 == *p || w->other == *p)
+                    {
+                        best = *p;
+                        break;
+                    }
+                if (best == *state)
+                    add_row(ROW_SPACE, i);
+            }
+        if (t3_unavailable() && agents_fruit_nav())
+            add_row(ROW_RETRY, 0);
+        if (agents_fruit_nav())
+            add_row(ROW_USAGE, 0);
     }
     else if (view == VIEW_AGENTS)
     {
+        if (agents_fruit_nav() && is_t3(space_id))
+            add_row(ROW_FILTER, 0);
         if (model.agents_valid && !strcmp(model.agents_ws, space_id))
             for (int i = 0; i < model.nagents; i++)
                 add_row(ROW_AGENT, i);
-        if (!model.agents_valid || strcmp(model.agents_ws, space_id) ||
-            model.nagents == 0)
+        if (!list->empty_title && (!model.agents_valid ||
+            strcmp(model.agents_ws, space_id) || model.nagents == 0))
             add_row(ROW_EMPTY, 0);
     }
     else
@@ -938,9 +1197,12 @@ static void build_rows(struct gui_synclist *list)
         for (int i = 0; i < n; i++)
             add_row(ROW_TEXT, i);
         for (int i = 0; i < q->noptions; i++)
-            add_row(ROW_OPTION, i);
+            if (!is_t3(q->id) || !q->options[i].custom)
+                add_row(ROW_OPTION, i);
         if (q->multi)
             add_row(ROW_SUBMIT, 0);
+        if (!strncmp(q->id, "t3q", 3))
+            add_row(ROW_DISMISS, 0);
     }
 }
 
@@ -966,15 +1228,27 @@ static const char *row_text(int item, char *buf, size_t size)
             q = &model.questions[0];
             if (model.nquestions == 1)
                 return q->nlines ? q->lines[q->nlines - 1] : q->agent;
-            snprintf(buf, size, "%d questions waiting", model.nquestions);
+            snprintf(buf, size, str(LANG_AGENTS_QUESTIONS_WAITING),
+                     model.nquestions);
             return buf;
         case ROW_SPACE:
-            if (is_t3(r->id))
-            {
-                snprintf(buf, size, "◆ %s", model.ws[r->index].label);
-                return buf;
-            }
             return model.ws[r->index].label;
+        case ROW_FILTER:
+            snprintf(buf, size, !strcmp(space_tab, "all") ? "%s   [%s]" :
+                     "[%s]   %s", str(LANG_AGENTS_ACTIVE), str(LANG_AGENTS_ALL));
+            return buf;
+        case ROW_USAGE:
+            return str(LANG_AGENTS_USAGE);
+        case ROW_DISMISS:
+            return str(LANG_AGENTS_DISMISS);
+        case ROW_ANSWER_PENDING:
+            return str(LANG_AGENTS_ANSWER_PENDING);
+        case ROW_VOICE:
+            return str(LANG_AGENTS_DESKTOP_VOICE);
+        case ROW_OPEN_COMPUTER:
+            return str(LANG_AGENTS_OPEN_COMPUTER);
+        case ROW_RETRY:
+            return str(LANG_AGENTS_RETRY);
         case ROW_T3_HEADER:
             return "T3";
         case ROW_AGENT:
@@ -1004,18 +1278,25 @@ static const char *row_text(int item, char *buf, size_t size)
             return buf;
         }
         case ROW_SUBMIT:
-            return "Submit";
+            return str(LANG_AGENTS_SUBMIT);
         case ROW_ACTION:
             return model.actions[r->index].label;
         default:
+            if (view == VIEW_SPACES && t3_flat())
+                return str(!model.agents_valid || strcmp(model.agents_ws, space_id)
+                           ? LANG_AGENTS_LOADING_THREADS :
+                           !strcmp(space_tab, "all") ? LANG_AGENTS_NO_THREADS
+                                                     : LANG_AGENTS_NO_ACTIVE);
             if (view == VIEW_SPACES)
-                return "No herdr workspaces";
+                return str(t3_mode() ? LANG_AGENTS_NO_T3_PROJECTS
+                                     : LANG_AGENTS_NO_PROJECTS);
             if (view == VIEW_ACTIONS)
-                return "No actions";
+                return str(LANG_AGENTS_NO_ACTIONS);
             if (is_t3(space_id))
-                return "No threads in this filter";
-            return model.hello ? "No agents in this tab"
-                               : "Waiting for data…";
+                return str(!strcmp(space_tab, "all") ? LANG_AGENTS_NO_THREADS
+                                                     : LANG_AGENTS_NO_ACTIVE);
+            return model.hello ? str(LANG_AGENTS_NO_AGENTS_TAB)
+                               : str(LANG_AGENTS_WAIT_DATA);
     }
 }
 
@@ -1032,8 +1313,12 @@ static const char *row_name(int item, void *data, char *buf, size_t size)
         return text;
     char value[64];
     const char *v = row_value(item, data, value, sizeof value);
-    return fit(buf, size, text, v[0] && v[1] && v[2] ? SHORT_CELL
-                                                     : TEXT_CELL);
+    /* Under a selection bar the list ends a cut label itself, so the label
+     * may run up to a short right-hand side */
+    bool bar = ui_theme_style(UI_STYLE_SELECTION) == UI_SELECTION_BAR;
+    int cell = !(v[0] && v[1] && v[2]) ? TEXT_CELL : !bar ? SHORT_CELL :
+               MAX(SHORT_CELL, TEXT_CELL - text_px_in(v + 2, agents_list_font) - 16);
+    return fit_in(buf, size, text, cell, agents_list_font);
 }
 
 /* %Lv: see the file header */
@@ -1066,7 +1351,21 @@ static const char *row_value(int item, void *data, char *buf, size_t size)
             break;
         case ROW_AGENT:
             icon = agent_state(&model.agents[r->index]);
-            snprintf(right, sizeof right, "%s", status_word(icon));
+            const char *word = status_word(icon);
+            if (is_t3(r->id))
+                word = icon == 'b' ? (const char *)str(LANG_AGENTS_ASK) :
+                       icon == 'w' ? (const char *)str(LANG_AGENTS_RUN) :
+                       icon == 'f' ? (const char *)str(LANG_AGENTS_ERR) : word;
+            snprintf(right, sizeof right, "%s", word);
+            break;
+        case ROW_FILTER:
+            strlcpy(right, str(LANG_AGENTS_SWITCH), sizeof right);
+            break;
+        case ROW_USAGE:
+            strlcpy(right, str(LANG_AGENTS_SEVEN_DAYS), sizeof right);
+            break;
+        case ROW_DISMISS:
+            strlcpy(right, str(LANG_AGENTS_SKIP_T3), sizeof right);
             break;
         case ROW_TEXT:
         case ROW_T3_HEADER:
@@ -1097,7 +1396,7 @@ static const char *row_value(int item, void *data, char *buf, size_t size)
             for (int i = 0; q && i < q->noptions; i++)
                 n += !strncmp(q->options[i].label, "[x] ", 4);
             if (n)
-                snprintf(right, sizeof right, "%d chosen", n);
+                snprintf(right, sizeof right, str(LANG_N_SELECTED), n);
             break;
         }
         default:
@@ -1105,7 +1404,7 @@ static const char *row_value(int item, void *data, char *buf, size_t size)
             break;
     }
     snprintf(buf, size, "%c%c%s", style, icon,
-             fit(right, sizeof right, right, RIGHT_CELL));
+             fit_in(right, sizeof right, right, RIGHT_CELL, agents_list_font));
     return buf;
 }
 
@@ -1116,19 +1415,24 @@ static const char *row_description(int item, void *data, char *buf,
                                    size_t size)
 {
     (void)data;
-    if (view != VIEW_AGENTS || item < 0 || item >= nrows)
+    if ((view != VIEW_AGENTS && !threads_view()) || item < 0 || item >= nrows)
         return NULL;
     if (rows[item].kind == ROW_ALERT)
     {
         const struct hr_question *q = &model.questions[0];
         if (model.nquestions > 1)
-            return "Select to answer the first";
-        snprintf(buf, size, "%s asks", q->agent);
+            return str(LANG_AGENTS_ANSWER_FIRST);
+        snprintf(buf, size, str(LANG_AGENTS_ASKS), q->agent);
         return buf;
     }
     if (rows[item].kind != ROW_AGENT)
         return NULL;
     const struct hr_agent *a = &model.agents[rows[item].index];
+    if (is_t3(a->pane))
+    {
+        snprintf(buf, size, "%s%s%s", a->title, a->last[0] ? "\n" : "", a->last);
+        return buf;
+    }
     bool titled = a->title[0] && agent_name(a) != a->title;
     snprintf(buf, size, "%s%s%s%s%s", a->kind, titled ? " · " : "",
              titled ? a->title : "", a->last[0] ? "\n" : "", a->last);
@@ -1160,11 +1464,21 @@ static const char *view_title(void)
 {
     static char title[64];
     if (pending_req[0])
-        return "Answering…";
+        return str(LANG_AGENTS_ANSWERING);
     if (view == VIEW_AGENTS)
     {
         if (is_t3(space_id))
-            return !strcmp(space_tab, "all") ? "‹ All" : "Active ›";
+        {
+            const struct hr_workspace *w = find_space(space_id);
+            const char *name = w ? w->label :
+                               (const char *)str(LANG_AGENTS_THREADS);
+            if (agents_fruit_nav())
+                return name;
+            bool all = !strcmp(space_tab, "all");
+            snprintf(title, sizeof title, all ? "%s · ‹ %s" : "%s · %s ›",
+                     name, str(all ? LANG_AGENTS_ALL : LANG_AGENTS_ACTIVE));
+            return title;
+        }
         /* The tab, with an arrow for each neighbour; the workspace alone
          * when it has one tab, or from a computer that lists no tabs */
         const struct hr_workspace *w = find_space(space_id);
@@ -1177,10 +1491,11 @@ static const char *view_title(void)
                      i < model.ntabs - 1 ? " ›" : "");
         }
         else
-            snprintf(title, sizeof title, "%s", w ? w->label : "Agents");
+            snprintf(title, sizeof title, "%s",
+                     w ? w->label : (const char *)str(LANG_AGENTS));
         return title;
     }
-    if (view == VIEW_DETAIL)
+    if (view == VIEW_DETAIL || view == VIEW_ACTIONS || view == VIEW_CONFIRM)
     {
         /* The agent's name, or its kind when it has none: never the task,
          * which the page's TASK line carries. Cut rather than scrolled. */
@@ -1191,26 +1506,24 @@ static const char *view_title(void)
     if (view == VIEW_QUESTION)
     {
         const struct hr_question *q = current_question();
-        snprintf(title, sizeof title, "%s", q ? q->agent : "Question");
+        const struct hr_workspace *w = q ? find_space(q->workspace) : NULL;
+        snprintf(title, sizeof title, "%s%s", q && is_t3(q->id) ? "T3 · " : "",
+                 w ? w->label : q ? q->agent :
+                 (const char *)str(LANG_AGENTS_QUESTION));
         return title;
     }
     if (view == VIEW_USAGE)
-        return "Usage";
-    if (view == VIEW_ACTIONS || view == VIEW_CONFIRM)
-        return "Actions";
-    return "Agents";
+        return str(LANG_AGENTS_USAGE);
+    return str(t3_flat() ? LANG_AGENTS_T3_THREADS :
+               t3_mode() ? LANG_AGENTS_T3_PROJECTS : LANG_AGENTS);
 }
 
-/* Fixed colours for the question and talk surfaces. */
-#define USE_TEXT    LCD_RGBPACK(255, 255, 255)
-#define USE_SOFT    LCD_RGBPACK(216, 216, 216)
-#define USE_DIM     LCD_RGBPACK(189, 189, 189)
+/* Semantic colours used by Usage and activity indicators. */
 #define USE_WARN    LCD_RGBPACK(255, 183, 77)
 #define USE_PACE    LCD_RGBPACK(255, 214, 0)
 #define USE_FULL    LCD_RGBPACK(255, 110, 110)
 #define USE_WEEK    (7 * 86400)
 #define USE_LINE    21      /* pixels from one text line to the next */
-#define USE_BLOCK   40      /* pixels a service takes */
 
 struct panel_ink {
     unsigned text, muted, fill, warn;
@@ -1253,13 +1566,15 @@ static const char *fmt_reset(char *buf, size_t size, int secs)
         return "—";
     secs -= (current_tick - usage_at) / HZ;
     if (secs < 60)
-        return "<1m";
+        return str(LANG_AGENTS_BELOW_MINUTE);
     if (secs >= 86400)
-        snprintf(buf, size, "%dd%dh", secs / 86400, secs % 86400 / 3600);
+        snprintf(buf, size, str(LANG_AGENTS_DAYS_HOURS),
+                 secs / 86400, secs % 86400 / 3600);
     else if (secs >= 3600)
-        snprintf(buf, size, "%dh%dm", secs / 3600, secs % 3600 / 60);
+        snprintf(buf, size, str(LANG_AGENTS_HOURS_MINUTES),
+                 secs / 3600, secs % 3600 / 60);
     else
-        snprintf(buf, size, "%dm", secs / 60);
+        snprintf(buf, size, str(LANG_AGENTS_MINUTES), secs / 60);
     return buf;
 }
 
@@ -1352,33 +1667,34 @@ static unsigned limit_colour(unsigned colour, unsigned bg, unsigned text)
     return text;
 }
 
-/* One limit in a cell w wide: its label, a bar, and the used percent and
- * reset time at the cell's right. A bar with no room is left out. */
-static void draw_limit(struct screen *d, const struct panel_ink *ink, int x, int y, int w,
-                       const char *label, int pct, int reset, int period,
-                       bool dim)
+/* One limit in a cell w wide: its label and the used percent with the
+ * reset time on a line of the small font, and its bar under them */
+#define USE_BAR     5       /* the bar's height */
+#define USE_MARGIN  10      /* the panel's inset from either side */
+static int draw_limit(struct screen *d, struct viewport *vp,
+                      const struct panel_ink *ink, int x, int y, int w,
+                      const char *label, int pct, int reset, int period,
+                      bool dim)
 {
     char r[16], text[24];
-    if (pct < 0)
-        snprintf(text, sizeof text, "—");
-    else
-        snprintf(text, sizeof text, "%d%% %s", pct,
+    if (pct >= 0)
+        snprintf(text, sizeof text, "%d%% · %s", pct,
                  fmt_reset(r, sizeof r, reset));
-    unsigned colour = dim ? ink->muted : ink->text;
-    int lw = text_w(d, label), tw = text_w(d, text);
+    else if (reset >= 0)
+        snprintf(text, sizeof text, "— · %s", fmt_reset(r, sizeof r, reset));
+    else
+        snprintf(text, sizeof text, "—");
+    vp->font = agents_small_font;
     text_at(d, x, y, ink->muted, label);
-    text_at(d, x + w - tw, y, colour, text);
-    int bx = x + lw + 5, bw = w - lw - tw - 11;
-    if (bw < 12)
-        return;
-    int by = y + 6, bh = 8;
-    int height = lcd_current_viewport->height;
-    if (by >= height || by + bh <= 0)
-        return;
-    int sample_y = MAX(0, MIN(by + bh / 2, height - 1));
-    unsigned bg = limit_background(bx, sample_y, bw, ink->text);
+    text_at(d, x + w - text_w(d, text), y, dim ? ink->muted : ink->text, text);
+    int by = y + font_get(agents_small_font)->height + 2;
+    int height = vp->height;
+    if (by >= height || by + USE_BAR <= 0)
+        return by + USE_BAR;
+    int sample_y = MAX(0, MIN(by + USE_BAR / 2, height - 1));
+    unsigned bg = limit_background(x, sample_y, w, ink->text);
     d->set_foreground(limit_colour(ink->muted, bg, ink->text));
-    d->drawrect(bx, by, bw, bh);
+    draw_round_rect(d, x, by, w, USE_BAR, USE_BAR / 2, 1);
     if (pct > 0)
     {
         /* Stale only greys a bar that is neither full nor ahead of its
@@ -1389,60 +1705,71 @@ static void draw_limit(struct screen *d, const struct panel_ink *ink, int x, int
                         hr_usage_over_pace(pct, left, period) ? USE_PACE :
                         dim ? ink->muted : ink->fill;
         d->set_foreground(limit_colour(fill, bg, ink->text));
-        d->fillrect(bx + 1, by + 1, MAX(1, (bw - 2) * pct / 100), bh - 2);
+        fill_round_rect(d, x, by, MAX(USE_BAR, w * MIN(pct, 100) / 100),
+                        USE_BAR, USE_BAR / 2);
     }
+    return by + USE_BAR;
 }
 
-/* A service: its name, tokens and cost, then its limits. A service
+/* A service: its name, with its tokens and cost on the right, then its
+ * limits side by side. A service with no limits stops after its name; one
  * with nothing to show, or whose figures could not be read, is greyed and
- * gives its note in place of the limits. */
-static void draw_service(struct screen *d, const struct panel_ink *ink, int y, int w,
-                         const struct hr_service *s, bool stale)
+ * gives its note on the right. Returns the y after it. */
+static int draw_service(struct screen *d, struct viewport *vp,
+                        const struct panel_ink *ink, int y, int name_font,
+                        const struct hr_service *s, bool stale)
 {
     static const char *const names[HR_USAGE_SVCS] =
         { "Codex", "Claude", "Grok", "Gemini" };
-    char t[16], c[16], right[40];
+    char t[16], c[16], right[48];
     bool grey = s->state == 'n' || s->state == 'e';
     bool dim = stale || grey;
     int i = s - model.usage.svc;
-    text_at(d, 0, y, dim ? ink->muted : ink->text,
-            names[i]);
-    if (s->state == 'e' || (s->state == 'n' && s->tokens <= 0))
-        snprintf(right, sizeof right, "—");
+    int x = USE_MARGIN, w = vp->width - 2 * USE_MARGIN;
+    int name_h = font_get(name_font)->height;
+    vp->font = name_font;
+    text_at(d, x, y, dim ? ink->muted : ink->text, names[i]);
+    int name_w = text_w(d, names[i]);
+    if (grey)
+        strlcpy(right, s->note[0] ? s->note :
+                (const char *)str(s->state == 'e' ? LANG_AGENTS_CANNOT_READ
+                                                 : LANG_AGENTS_NOT_USED),
+                sizeof right);
     else
-        snprintf(right, sizeof right, "%s  %s",
+        snprintf(right, sizeof right, "%s · %s",
                  fmt_tokens(t, sizeof t, s->tokens),
                  fmt_usd(c, sizeof c, s->usd_milli));
-    text_at(d, w - text_w(d, right), y, dim ? ink->muted : ink->text, right);
-    y += USE_LINE - 2;
-    if (grey)
-    {
-        char note[48];
-        text_at(d, 0, y, ink->muted, fit(note, sizeof note,
-                s->note[0] ? s->note : s->state == 'e' ? "Cannot read"
-                                                       : "Not used", w));
-        return;
-    }
+    vp->font = agents_small_font;
+    fit_in(right, sizeof right, right, w - name_w - 12, agents_small_font);
+    /* On the name's baseline */
+    int ry = y + font_get(name_font)->ascent -
+             font_get(agents_small_font)->ascent;
+    text_at(d, x + w - text_w(d, right), ry, dim ? ink->muted : ink->text, right);
+    y += name_h;
+    if (s->state != 'o')
+        return y;
+    y += 2;
     /* A service with no 5h limit has one bar, the week's, the row wide */
     if (s->h5_pct < 0 && s->h5_reset < 0)
+        y = draw_limit(d, vp, ink, x, y, w, str(LANG_AGENTS_WEEK),
+                       s->wk_pct, s->wk_reset, USE_WEEK, dim);
+    else
     {
-        draw_limit(d, ink, 0, y, w, "Week", s->wk_pct, s->wk_reset,
-                   USE_WEEK, dim);
-        return;
+        int half = (w - 16) / 2;
+        draw_limit(d, vp, ink, x, y, half, str(LANG_AGENTS_FIVE_HOURS),
+                   s->h5_pct, s->h5_reset, 5 * 3600, dim);
+        y = draw_limit(d, vp, ink, x + w - half, y, half, str(LANG_AGENTS_WEEK),
+                       s->wk_pct, s->wk_reset, USE_WEEK, dim);
     }
-    int half = (w - 12) / 2;
-    draw_limit(d, ink, 0, y, half, "5h", s->h5_pct, s->h5_reset, 5 * 3600,
-               dim);
-    draw_limit(d, ink, w - half, y, half, "wk", s->wk_pct, s->wk_reset, USE_WEEK,
-               dim);
+    return y;
 }
 
-/* Draw the usage figures and bar outlines directly over the list backdrop. */
+/* Draw the usage figures and bars directly over the list backdrop. */
 static void draw_usage(struct gui_synclist *list)
 {
     struct screen *d = &screens[SCREEN_MAIN];
     struct viewport canvas = panel_viewport(list);
-    const struct viewport *vp = &canvas;
+    struct viewport *vp = &canvas;
     struct panel_ink ink = list_panel_ink();
     const struct hr_usage *u = &model.usage;
     char buf[48], t[16], c[16];
@@ -1450,28 +1777,49 @@ static void draw_usage(struct gui_synclist *list)
     const char *t_trouble = trouble(buf, sizeof buf);
     if (!u->have)
     {
-        const char *msg = t_trouble ? t_trouble : "Waiting for usage…";
+        const char *msg = t_trouble ? t_trouble :
+                          (const char *)str(LANG_AGENTS_WAIT_USAGE);
+        vp->font = agents_small_font;
         text_at(d, (vp->width - text_w(d, msg)) / 2,
-                (vp->height - USE_LINE) / 2, ink.muted, msg);
+                (vp->height - font_get(agents_small_font)->height) / 2,
+                ink.muted, msg);
     }
     else
     {
         int age = usage_age();
         bool stale = t_trouble || !u->ok || age > 3 * USAGE_EVERY / HZ;
+        int limits = 0;
         for (int i = 0; i < HR_USAGE_SVCS; i++)
-            draw_service(d, &ink, i * USE_BLOCK - usage_scroll, vp->width,
-                         &u->svc[i], stale);
-        int y = HR_USAGE_SVCS * USE_BLOCK - usage_scroll;
-        d->set_foreground(ink.muted);
-        d->hline(0, vp->width - 1, y);
-        y += 3;
-        snprintf(buf, sizeof buf, "%s  %s", fmt_tokens(t, sizeof t, u->tokens),
-                 fmt_usd(c, sizeof c, u->usd_milli));
-        text_at(d, 0, y, stale ? ink.muted : ink.text, "Total");
-        text_at(d, text_w(d, "Total") + 10, y, stale ? ink.muted : ink.text,
-                buf);
+            limits += u->svc[i].state == 'o';
+        int small_h = font_get(agents_small_font)->height;
+        int limit_h = small_h + USE_BAR + 4;
+        int name_font = agents_list_font;
+        int rows = HR_USAGE_SVCS + 1; /* providers and total */
+        int content = rows * font_get(name_font)->height + limits * limit_h;
+        if (content + 2 * (rows + 1) > vp->height)
+        {
+            name_font = agents_small_font;
+            content = rows * small_h + limits * limit_h;
+        }
+        int gap = MAX(2, MIN(9, (vp->height - content) / (rows + 1)));
+        int y = gap;
+        for (int i = 0; i < HR_USAGE_SVCS; i++)
+            y = draw_service(d, vp, &ink, y, name_font, &u->svc[i], stale) + gap;
+        d->set_foreground(ui_theme_rgb565(UI_COLOR_SEPARATOR));
+        d->hline(USE_MARGIN, vp->width - USE_MARGIN - 1, y - gap / 2);
+        vp->font = name_font;
+        const char *total = str(LANG_AGENTS_TOTAL);
+        text_at(d, USE_MARGIN, y, stale ? ink.muted : ink.text, total);
+        int total_w = text_w(d, total);
+        int ry = y + font_get(name_font)->ascent -
+                 font_get(agents_small_font)->ascent;
+        vp->font = agents_small_font;
         if (stale)
-            text_at(d, vp->width - text_w(d, "stale"), y, ink.warn, "stale");
+            text_at(d, USE_MARGIN + total_w + 8, ry, ink.warn, str(LANG_AGENTS_STALE));
+        snprintf(buf, sizeof buf, "%s · %s", fmt_tokens(t, sizeof t, u->tokens),
+                 fmt_usd(c, sizeof c, u->usd_milli));
+        text_at(d, vp->width - USE_MARGIN - text_w(d, buf), ry,
+                stale ? ink.muted : ink.text, buf);
     }
     d->set_viewport(previous);
     ui_flush_dirty();
@@ -1497,13 +1845,15 @@ static int detail_age(void)
 static const char *fmt_age(char *buf, size_t size, int secs)
 {
     if (secs < 60)
-        return "<1m";
+        return str(LANG_AGENTS_BELOW_MINUTE);
     if (secs < 3600)
-        snprintf(buf, size, "%dm", secs / 60);
+        snprintf(buf, size, str(LANG_AGENTS_MINUTES), secs / 60);
     else if (secs < 86400)
-        snprintf(buf, size, "%dh%02dm", secs / 3600, secs % 3600 / 60);
+        snprintf(buf, size, str(LANG_AGENTS_HOURS_MINUTES_AGE),
+                 secs / 3600, secs % 3600 / 60);
     else
-        snprintf(buf, size, "%dd%dh", secs / 86400, secs % 86400 / 3600);
+        snprintf(buf, size, str(LANG_AGENTS_DAYS_HOURS),
+                 secs / 86400, secs % 86400 / 3600);
     return buf;
 }
 
@@ -1647,51 +1997,299 @@ static int detail_measure(const char *text, int bytes, void *ctx)
     return font_getstringnsize(text, bytes, NULL, NULL, font);
 }
 
+/* The T3 detail: the thread's title and state stay at the top. Below them
+ * the latest reply in the list font, then the recent messages newest
+ * first, each a speaker over its text in the small font. The body scrolls
+ * by pixels: t3_step is one reply line, t3_page a screen of body. */
+#define T3_MARGIN   8       /* the text's inset from either side */
+#define T3_GAP      9       /* above each earlier message */
+enum t3_line { T3_REPLY, T3_SPEAKER, T3_MESSAGE };
+static unsigned char t3_kind[DETAIL_LAYOUT_LINES];
+static int t3_step = 1, t3_page = 1;
+
+static int t3_font(int kind)
+{
+    return kind == T3_REPLY ? agents_list_font : agents_small_font;
+}
+
+static int t3_pitch(int kind)
+{
+    return font_get(t3_font(kind))->height + (kind == T3_REPLY ? 3 : 1);
+}
+
+/* Append text to the layout as lines of one kind, wrapped to width */
+static void t3_wrap(struct detail_layout *body, const char *text, int kind,
+                    int width)
+{
+    int font = t3_font(kind);
+    struct font *pf = font_get(font);
+    font_lock(font, true);
+    for (const char *p = text; *p && body->count < DETAIL_LAYOUT_LINES; )
+    {
+        const char *end;
+        const char *next = text_wrap_next_punct(p, width, pf, &end);
+        int len = end - p;
+        if (body->used + len + 1 >= DETAIL_LAYOUT_BYTES || next <= p)
+            break;
+        int i = body->count++;
+        t3_kind[i] = kind;
+        body->start[i] = body->used;
+        memcpy(body->text + body->used, p, len);
+        body->used += len;
+        body->end[i] = body->used;
+        body->text[body->used++] = '\0';
+        p = next;
+    }
+    font_lock(font, false);
+}
+
+/* Lay out the reply and the steps, which the daemon sends as "You: …" or
+ * "Assistant: …". A step that repeats the reply is left out. */
+static void t3_layout(struct detail_layout *body, int width)
+{
+    body->width = width;
+    body->used = body->count = 0;
+    t3_wrap(body, body->wire, T3_REPLY, width);
+    for (int i = HR_DETAIL_STEPS - 1; i >= 0; i--)
+    {
+        const char *step = body->steps[i], *text = step;
+        bool you = !strncmp(step, "You: ", 5);
+        bool assistant = !strncmp(step, "Assistant: ", 11);
+        text += you ? 5 : assistant ? 11 : 0;
+        size_t n = MIN(strlen(text), (size_t)40);
+        if (!*text || (assistant && !strncmp(body->wire, text, n)))
+            continue;
+        if (you || assistant)
+            t3_wrap(body, str(you ? LANG_AGENTS_YOU : LANG_AGENTS_ASSISTANT),
+                    T3_SPEAKER, width);
+        t3_wrap(body, text, T3_MESSAGE, width);
+    }
+}
+
+/* The body's height in pixels, the gaps above each speaker included */
+static int t3_height(const struct detail_layout *body)
+{
+    int h = 0;
+    for (int i = 0; i < body->count; i++)
+        h += t3_pitch(t3_kind[i]) + (t3_kind[i] == T3_SPEAKER ? T3_GAP : 0);
+    return h;
+}
+
+static void draw_t3_body(struct screen *d, struct viewport *vp, int top,
+                         unsigned colour, unsigned muted)
+{
+    const struct hr_detail *det = &model.detail;
+    struct detail_layout *body = &detail_layout;
+    const int width = MAX(1, vp->width - 2 * T3_MARGIN);
+    bool changed = strcmp(body->wire, det->say) ||
+                   memcmp(body->steps, det->step, sizeof body->steps);
+    /* A reader scrolled down keeps the text in place; new text waits for
+     * the top */
+    detail_new = changed && body->used && detail_scroll > 0;
+    if (body->width != width || (changed && !detail_new))
+    {
+        hr_copy(body->wire, det->say, sizeof body->wire);
+        memcpy(body->steps, det->step, sizeof body->steps);
+        t3_layout(body, width);
+    }
+
+    struct viewport pane = *vp;
+    pane.y += top;
+    pane.height = MAX(1, vp->height - KEYBAR - top);
+    t3_step = t3_pitch(T3_REPLY);
+    t3_page = MAX(t3_step, pane.height - t3_step);
+    detail_scroll_max = MAX(0, t3_height(body) - pane.height);
+    detail_scroll = MIN(detail_scroll, detail_scroll_max);
+    d->set_viewport(&pane);
+    int y = -detail_scroll;
+    for (int i = 0; i < body->count && y < pane.height; i++)
+    {
+        int kind = t3_kind[i];
+        if (kind == T3_SPEAKER)
+            y += T3_GAP;
+        int pitch = t3_pitch(kind);
+        /* A line cut by the top edge shows; one cut by the bottom waits */
+        if (y + pitch > 0 && y + pitch <= pane.height)
+        {
+            pane.font = t3_font(kind);
+            text_at(d, T3_MARGIN, y, kind == T3_MESSAGE ? colour : kind == T3_REPLY ?
+                    colour : muted, body->text + body->start[i]);
+        }
+        y += pitch;
+    }
+    if (detail_scroll_max > 0)
+    {
+        int thumb = MAX(6, pane.height * pane.height / (pane.height + detail_scroll_max));
+        d->set_foreground(ui_theme_rgb565(UI_COLOR_SEPARATOR));
+        d->fillrect(vp->width - 3, 0, 2, pane.height);
+        d->set_foreground(ui_theme_rgb565(UI_COLOR_ACCENT));
+        d->fillrect(vp->width - 3, (pane.height - thumb) * detail_scroll / detail_scroll_max,
+                    2, thumb);
+    }
+    if (detail_new)
+    {
+        const char *note = str(LANG_AGENTS_NEW);
+        pane.font = agents_small_font;
+        int w = text_w(d, note) + 12, h = font_get(agents_small_font)->height + 4;
+        d->set_foreground(ui_theme_rgb565(UI_COLOR_MODAL_BG));
+        fill_round_rect(d, vp->width - w - T3_MARGIN, 2, w, h, h / 2);
+        text_at(d, vp->width - w - T3_MARGIN + 6, 4,
+                ui_theme_rgb565(UI_COLOR_MODAL_FG), note);
+    }
+    d->set_viewport(vp);
+}
+
+static void detail_keybar(struct screen *d, struct viewport *vp)
+{
+    int y = vp->height - KEYBAR;
+    const char *key = agents_fruit_nav() ?
+        str(LANG_AGENTS_DETAIL_WHEEL) :
+        str(LANG_AGENTS_DETAIL_PAGE);
+    unsigned tint = ui_theme_rgb565(UI_COLOR_LIST_TINT);
+    d->set_foreground(tint);
+    d->fillrect(0, y, vp->width, KEYBAR);
+    d->set_foreground(ui_theme_rgb565(UI_COLOR_SEPARATOR));
+    d->hline(0, vp->width - 1, y);
+    int font = vp->font;
+    vp->font = agents_small_font;
+    char cut[88];
+    fit_in(cut, sizeof cut, key, vp->width - 2 * T3_MARGIN, agents_small_font);
+    text_at(d, (vp->width - text_w(d, cut)) / 2,
+            y + (KEYBAR - font_get(agents_small_font)->height) / 2 + 1,
+            color_fit_contrast(ui_theme_rgb565(UI_COLOR_MUTED), tint, 450), cut);
+    vp->font = font;
+}
+
+/* The T3 header: the thread's title, then a dot, its state, its model and
+ * the time in the state, over a rule. Returns where the body starts. */
+static int draw_t3_header(struct screen *d, struct viewport *vp,
+                          const struct panel_ink *ink, char state, int secs)
+{
+    const struct hr_detail *det = &model.detail;
+    bool have = model.detail_valid && !strcmp(model.detail_pane, detail_pane);
+    const int width = vp->width - 2 * T3_MARGIN;
+    char buf[128], age[16];
+    int font = vp->font, y = 6;
+
+    const char *title = have && det->task[0] ? det->task :
+                        detail_agent.name[0] ? detail_agent.name :
+                        (const char *)str(LANG_AGENTS_THREAD);
+    vp->font = agents_title_font;
+    text_at(d, T3_MARGIN, y, ink->text,
+            fit_in(buf, sizeof buf, title, width, agents_title_font));
+    y += font_get(agents_title_font)->height + 3;
+
+    /* The wire prefixes remain English; the model suffix is host content. */
+    static const struct {
+        char state;
+        const char *wire;
+        int id;
+    } statuses[] = {
+        { 'w', "Running", LANG_AGENTS_RUNNING },
+        { 'b', "Waiting", LANG_AGENTS_WAITING },
+        { 'f', "Failed", LANG_AGENTS_STATUS_FAILED },
+        { 'd', "Completed", LANG_AGENTS_COMPLETED },
+        { 'i', "Idle", LANG_AGENTS_STATUS_IDLE },
+    };
+    const char *word = "";
+    const char *rest = "";
+    char now[HR_DETAIL_TEXT];
+    const bool have_word = have && det->now[0];
+    if (have_word)
+    {
+        hr_copy(now, det->now, sizeof now);
+        char *dot = strstr(now, " · ");
+        if (dot)
+        {
+            rest = det->now + (dot - now);
+            *dot = '\0';
+        }
+        word = now;
+    }
+    for (unsigned i = 0; i < ARRAYLEN(statuses); i++)
+        if (have_word ? !strcmp(word, statuses[i].wire)
+                      : state == statuses[i].state)
+        {
+            word = str(statuses[i].id);
+            break;
+        }
+    vp->font = agents_small_font;
+    int h = font_get(agents_small_font)->height;
+    unsigned colour = state == 'b' || state == 'f' ? ink->warn : ink->text;
+    draw_disc(d, T3_MARGIN, y + (h - DET_DOT) / 2,
+              state == 'b' ? DOT_RED : state == 'w' ? DOT_GREEN :
+              state == 'f' ? DOT_CORAL : state == 'd' ? DOT_TEAL : DOT_GREY);
+    int x = T3_MARGIN + DET_DOT + 6;
+    text_at(d, x, y, colour, word);
+    x += text_w(d, word);
+    snprintf(buf, sizeof buf, "%s%s%s", rest, secs >= 0 ? " · " : "",
+             secs >= 0 ? fmt_age(age, sizeof age, secs) : "");
+    text_at(d, x, y, ink->muted,
+            fit_in(buf, sizeof buf, buf, vp->width - T3_MARGIN - x, agents_small_font));
+    y += h + 6;
+    d->set_foreground(ui_theme_rgb565(UI_COLOR_SEPARATOR));
+    d->hline(T3_MARGIN, vp->width - T3_MARGIN - 1, y);
+    vp->font = font;
+    return y + 6;
+}
+
+/* A rounded band across the view with one line of small text in it */
+static int draw_t3_band(struct screen *d, struct viewport *vp, int y,
+                        unsigned fill, unsigned colour, const char *text)
+{
+    int font = vp->font;
+    int h = font_get(agents_small_font)->height + 8;
+    char cut[96];
+    d->set_foreground(fill);
+    fill_round_rect(d, T3_MARGIN, y, vp->width - 2 * T3_MARGIN, h, 5);
+    vp->font = agents_small_font;
+    text_at(d, T3_MARGIN + 8, y + 4, colour,
+            fit_in(cut, sizeof cut, text, vp->width - 2 * T3_MARGIN - 16,
+                   agents_small_font));
+    vp->font = font;
+    return y + h + 6;
+}
+
+static void draw_t3_detail(struct screen *d, struct viewport *vp,
+                           const struct panel_ink *ink, char state, int secs,
+                           const char *t_trouble)
+{
+    const struct hr_detail *det = &model.detail;
+    bool have = model.detail_valid && !strcmp(model.detail_pane, detail_pane);
+    unsigned bg = ui_theme_rgb565(UI_COLOR_BACKGROUND);
+    task_text[0] = '\0';
+    int y = draw_t3_header(d, vp, ink, state, secs);
+    detail_keybar(d, vp);
+    if (t_trouble)
+        y = draw_t3_band(d, vp, y, color_blend(bg, ink->warn, 48), ink->text,
+                         !model.hello ? (const char *)str(LANG_AGENTS_DISCONNECTED)
+                                      : t_trouble);
+    else if (hr_model_question_for(&model, detail_pane) || (have && det->input[0]))
+        y = draw_t3_band(d, vp, y, color_blend(bg, ink->warn, 64), ink->text,
+                         agents_fruit_nav() ? str(LANG_AGENTS_ANSWER_ACTIONS) :
+                         str(LANG_AGENTS_HOLD_ANSWER));
+    if (!have || (!det->say[0] && !det->step[0][0] && !det->step[1][0] &&
+                  !det->step[2][0] && !detail_layout.used))
+    {
+        const char *msg = str(have ? LANG_AGENTS_THREAD_EMPTY
+                                   : LANG_AGENTS_THREAD_LOADING);
+        int font = vp->font;
+        vp->font = agents_small_font;
+        text_at(d, (vp->width - text_w(d, msg)) / 2,
+                y + MAX(0, (vp->height - KEYBAR - y - font_get(agents_small_font)->height) / 2),
+                ink->muted, msg);
+        vp->font = font;
+    }
+    else
+        draw_t3_body(d, vp, y, t_trouble ? ink->muted : ink->text, ink->muted);
+}
+
 /* Draw the detail view over the empty list. The agent's name and kind head
  * it, with a dot, its state and the time in it on the right; below a rule
  * come the task, the working line (or the state when done, idle or
  * asking), the message, wrapped to as many lines as it needs, and the last
  * steps, the oldest dropped first when the message needs their lines. A
  * fallback detail is the pane's last lines in grey, with no time. */
-static void draw_t3_body(struct screen *d, struct viewport *vp, int y,
-                         unsigned colour)
-{
-    const struct hr_detail *det = &model.detail;
-    const char *const fields[] = {
-        det->say, det->step[0], det->step[1], det->step[2],
-        det->input[0] ? "Pending request" : "", det->input
-    };
-    struct font *pf = font_get(vp->font);
-    int avail = MAX(1, (vp->height - y) / USE_LINE);
-    font_lock(vp->font, true);
-    int count = 0;
-    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++)
-        for (const char *p = fields[i], *end; *p; count++)
-            p = text_wrap_next_punct(p, vp->width, pf, &end);
-    detail_page_lines = avail;
-    detail_scroll_max = MAX(0, count - avail);
-    detail_scroll = MIN(detail_scroll, detail_scroll_max);
-
-    int row = -detail_scroll;
-    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++)
-        for (const char *p = fields[i]; *p && row < avail; row++)
-        {
-            const char *end;
-            const char *next = text_wrap_next_punct(p, vp->width, pf, &end);
-            if (row >= 0)
-            {
-                char line[200];
-                int len = MIN(end - p, (long)sizeof line - 1);
-                while (len > 0 && ((unsigned char)p[len] & 0xc0) == 0x80)
-                    len--;
-                snprintf(line, sizeof line, "%.*s", len, p);
-                text_at(d, 0, y + row * USE_LINE, colour, line);
-            }
-            p = next;
-        }
-    font_lock(vp->font, false);
-}
-
 static void draw_detail(struct gui_synclist *list)
 {
     struct screen *d = &screens[SCREEN_MAIN];
@@ -1699,7 +2297,7 @@ static void draw_detail(struct gui_synclist *list)
     struct viewport *vp = &canvas;
     struct panel_ink ink = list_panel_ink();
     const struct hr_detail *det = &model.detail;
-    char buf[128], age[16], line[200];
+    char buf[128], age[16], line[200], trouble_buf[48];
     struct viewport *previous = d->set_viewport(vp);
     const struct hr_agent *a = find_agent(detail_pane);
     if (a)
@@ -1709,10 +2307,19 @@ static void draw_detail(struct gui_synclist *list)
     bool have = model.detail_valid && !strcmp(model.detail_pane, detail_pane);
     bool fallback = have && det->age == -2;
     int secs = have ? detail_age() : -1;
-    const char *t_trouble = trouble(buf, sizeof buf);
+    const char *t_trouble = trouble(trouble_buf, sizeof trouble_buf);
+
+    char state = agent_state(a);
+    detail_shown_age = secs >= 0 ? secs / 60 : -1;
+    if (t3)
+    {
+        draw_t3_detail(d, vp, &ink, state, secs, t_trouble);
+        d->set_viewport(previous);
+        ui_flush_dirty();
+        return;
+    }
 
     /* The header: name · kind, and the dot, state and time on the right */
-    char state = agent_state(a);
     snprintf(buf, sizeof buf, "%s%s", status_word(state),
              secs >= 0 ? " " : "");
     if (secs >= 0)
@@ -1720,32 +2327,29 @@ static void draw_detail(struct gui_synclist *list)
         size_t n = strlen(buf);
         snprintf(buf + n, sizeof buf - n, "%s", fmt_age(age, sizeof age, secs));
     }
-    detail_shown_age = secs >= 0 ? secs / 60 : -1;
     int sw = text_w(d, buf);
     int h = font_get(vp->font)->height;
     text_at(d, vp->width - sw, 0, state == 'b' ? ink.warn : ink.text, buf);
     draw_disc(d, vp->width - sw - DET_DOT - 5, (h - DET_DOT) / 2,
               state == 'b' ? DOT_RED : state == 'w' ? DOT_GREEN :
-              state == 'd' ? DOT_TEAL : DOT_GREY);
+              state == 'f' ? DOT_CORAL : state == 'd' ? DOT_TEAL : DOT_GREY);
     snprintf(buf, sizeof buf, "%s%s%s", a->name[0] ? a->name : "",
              a->name[0] ? " · " : "", a->kind);
-    text_at(d, 0, 0, ink.muted,
-            fit(buf, sizeof buf, buf, vp->width - sw - DET_DOT - 13));
+    text_at(d, 0, 0, ink.muted, fit(buf, sizeof buf, buf, vp->width - sw - DET_DOT - 13));
     int y = USE_LINE + 2;
     d->set_foreground(ink.muted);
     d->hline(0, vp->width - 1, y);
     y += DET_GAP;
 
-    bool empty = have && !(t3 && det->input[0]) &&
+    bool empty = have &&
                  !det->task[0] && !det->now[0] && !det->say[0] &&
                  !det->step[0][0] && !det->step[1][0] && !det->step[2][0];
     if (!have || empty)
     {
         task_text[0] = '\0';
         const char *msg = t_trouble ? t_trouble :
-                          t3 ? (have ? "Nothing in the thread"
-                                     : "Waiting for the thread…") :
-                          have ? "Nothing in the pane" : "Waiting for the pane…";
+                          (const char *)str(have ? LANG_AGENTS_PANE_EMPTY
+                                                 : LANG_AGENTS_PANE_WAIT);
         text_at(d, (vp->width - text_w(d, msg)) / 2,
                 y + (vp->height - y - USE_LINE) / 2, ink.muted, msg);
         d->set_viewport(previous);
@@ -1770,7 +2374,7 @@ static void draw_detail(struct gui_synclist *list)
     }
 
     /* What is typed, first: it is what the wheel's keys are editing */
-    if (!t3 && det->input[0])
+    if (det->input[0])
         y = draw_input(d, vp, y, det->input,
                        det->input + hr_utf8_offset(det->input, det->cursor),
                        t_trouble ? ink.muted : ink.text, ink.muted);
@@ -1780,9 +2384,11 @@ static void draw_detail(struct gui_synclist *list)
     {
         unsigned colour = ink.text;
         const char *now = det->now;
-        if (!strcmp(now, "done") || !strcmp(now, "idle"))
+        bool done = !strcmp(now, "done");
+        if (done || !strcmp(now, "idle"))
         {
-            snprintf(line, sizeof line, "%s%s%s", now,
+            snprintf(line, sizeof line, "%s%s%s",
+                     str(done ? LANG_AGENTS_DONE : LANG_AGENTS_IDLE),
                      secs >= 0 ? " · " : "",
                      secs >= 0 ? fmt_age(age, sizeof age, secs) : "");
             now = line;
@@ -1794,14 +2400,6 @@ static void draw_detail(struct gui_synclist *list)
         y += USE_LINE;
     }
     y += DET_GAP;
-
-    if (t3)
-    {
-        draw_t3_body(d, vp, y, t_trouble ? ink.muted : ink.text);
-        d->set_viewport(previous);
-        ui_flush_dirty();
-        return;
-    }
 
     /* Retain closed lines during streaming. A reader above the bottom
      * keeps the accepted message, steps and body geometry until returning. */
@@ -1818,7 +2416,6 @@ static void draw_detail(struct gui_synclist *list)
     }
     y = detail_body_y;
     int avail = detail_body_avail, need = detail_layout.count;
-    detail_page_lines = MAX(1, avail);
     /* Tool rows consume spare space; starting/finishing a tool must never
      * push a message line off screen or change the scroll anchor. */
     int maximum = MAX(0, need - avail);
@@ -1844,273 +2441,376 @@ static void draw_detail(struct gui_synclist *list)
     ui_flush_dirty();
 }
 
-/* The question overlay is a view of Agents, never a nested screen. It is
- * drawn over the whole display: an amber rule and the asking agent at the
- * top, the question below, and at the bottom what can be chosen -- the
- * first options, or two big buttons for a yes/no -- over a band naming
- * the keys. Text goes on in DRMODE_FG so the chips and buttons show
- * through it. */
-#define Q_MARGIN    12
-#define Q_BAR       26      /* the key band at the bottom */
-#define Q_HEAD      40      /* where the question starts */
-#define Q_AMBER     USE_WARN
-#define Q_YES       LCD_RGBPACK(140, 220, 150)
-#define Q_NO        USE_FULL
-#define Q_FAINT     LCD_RGBPACK(90, 90, 90)
-#define Q_BAND      LCD_RGBPACK(38, 38, 38)
-#define Q_CHIP      LCD_RGBPACK(70, 52, 20)
-#define Q_PREVIEW   3       /* options shown on the alert */
+/* Sheets and alerts share the native modal palette and compositor. */
+#define Q_MARGIN 12
+#define ACTION_ROW_HEIGHT 24
 
 static void draw_mic(struct screen *d, int x, int y, unsigned colour);
+static int quick_choice(const struct hr_question *q, bool deny);
 
-/* The rule, a dot and the agent in bold, with where it is on the right */
-static int q_header(struct screen *d, struct viewport *vp)
+static void modal_label(struct screen *d, int x, int y, int width,
+                        unsigned colour, const char *text)
 {
-    char where[48], name[48];
-    d->set_foreground(Q_AMBER);
-    d->fillrect(0, 0, vp->width, 3);
-    d->fillrect(Q_MARGIN + 1, 13, 5, 7);
-    d->fillrect(Q_MARGIN, 14, 7, 5);
-    fit(where, sizeof where, question_tab, 120);
-    int ww = text_w(d, where);
-    text_at(d, vp->width - Q_MARGIN - ww, 7, USE_DIM, where);
-    int bold = font_get_ui_bold();
-    if (bold >= 0)
-        vp->font = bold;
-    /* fit() measures in FONT_UI; the bold face is a little wider */
-    fit(name, sizeof name, question_agent,
-        vp->width - 2 * Q_MARGIN - 14 - ww - 18);
-    text_at(d, Q_MARGIN + 14, 7, USE_TEXT, name);
-    vp->font = FONT_UI;
-    d->set_foreground(Q_FAINT);
-    d->hline(Q_MARGIN, vp->width - Q_MARGIN - 1, 32);
-    return Q_HEAD;
+    char line[160];
+    text_at(d, x, y, colour, fit(line, sizeof line, text, width));
 }
 
-/* The key band: each key in amber and what it does, the pairs spread over
- * the width */
-static void q_keys(struct screen *d, struct viewport *vp, int n,
-                   const char *const *keys)
+static void modal_footer(struct screen *d, struct viewport *vp,
+                         const char *text)
 {
-    int y = vp->height - Q_BAR, cell = vp->width / n;
-    d->set_foreground(Q_BAND);
-    d->fillrect(0, y, vp->width, Q_BAR);
-    for (int i = 0; i < n; i++)
-    {
-        const char *key = keys[2 * i], *what = keys[2 * i + 1];
-        int kw = text_w(d, key);
-        int x = i * cell + (cell - kw - 6 - text_w(d, what)) / 2;
-        text_at(d, x, y + 3, Q_AMBER, key);
-        text_at(d, x + kw + 6, y + 3, USE_SOFT, what);
-    }
+    int y = vp->height - KEYBAR;
+    unsigned bg = ui_theme_rgb565(UI_COLOR_MODAL_BG);
+    d->set_foreground(ui_theme_rgb565(UI_COLOR_MODAL_BORDER));
+    d->hline(1, vp->width - 2, y);
+    int font = vp->font;
+    vp->font = agents_small_font;
+    char line[160];
+    text_at(d, Q_MARGIN, y + (KEYBAR - font_get(vp->font)->height) / 2,
+            color_fit_contrast(ui_theme_rgb565(UI_COLOR_MUTED), bg, 450),
+            fit_in(line, sizeof line, text, vp->width - 2 * Q_MARGIN,
+                   vp->font));
+    vp->font = font;
 }
 
-/* The question from y down to bottom. A short first line -- Claude's
- * header -- becomes a chip; the rest wraps, with an ellipsis on the last
- * line that fits when there is more. */
-static int q_body(struct screen *d, struct viewport *vp, int y, int bottom)
+static void modal_button(struct screen *d, int x, int y, int w, int h,
+                         const char *label, unsigned accent, bool selected)
 {
-    const struct hr_question *q = current_question();
-    const char *text = question_line;
-    int width = vp->width - 2 * Q_MARGIN;
-    if (q)
+    unsigned bg = ui_theme_rgb565(UI_COLOR_MODAL_BG);
+    unsigned fg = ui_theme_rgb565(UI_COLOR_MODAL_FG);
+    int radius = agents_fruit_nav() ? 5 : 0;
+    if (selected)
     {
-        join_question(q);
-        text = question_text;
-        if (q->nlines > 1 && text_px(q->lines[0]) < width * 3 / 5)
-        {
-            int cw = text_px(q->lines[0]) + 12;
-            d->set_foreground(Q_CHIP);
-            d->fillrect(Q_MARGIN, y, cw, USE_LINE + 1);
-            text_at(d, Q_MARGIN + 6, y + 1, Q_AMBER, q->lines[0]);
-            y += USE_LINE + 7;
-            text = question_text + strlen(q->lines[0]);
-            while (*text == '\n' || *text == ' ')
-                text++;
-        }
-    }
-    struct dialog_text_line wrapped[8];
-    char line[200];
-    int n = dialog_wrap_text(text, width, FONT_UI, wrapped, 8);
-    int room = MAX(1, (bottom - y) / USE_LINE);
-    for (int i = 0; i < n && i < room; i++, y += USE_LINE)
-    {
-        int len = MIN(wrapped[i].len, (int)sizeof line - 4);
-        memcpy(line, wrapped[i].str, len);
-        line[len] = '\0';
-        if (len && line[len - 1] == '\n')
-            line[len - 1] = '\0';
-        if (i == room - 1 && i < n - 1)
-        {
-            strcat(line, "…");
-            fit(line, sizeof line, line, width);
-        }
-        text_at(d, Q_MARGIN, y, USE_TEXT, line);
-    }
-    return y;
-}
-
-/* Two buttons, LEFT for the yes, RIGHT for the no, each with its arrow */
-static void q_buttons(struct screen *d, struct viewport *vp,
-                      const struct hr_question *q, int y, int h)
-{
-    int bw = (vp->width - 2 * Q_MARGIN - 10) / 2;
-    for (int i = 0; i < 2; i++)
-    {
-        int x = Q_MARGIN + i * (bw + 10), num = i ? q->no : q->yes;
-        unsigned c = i ? Q_NO : Q_YES;
-        char label[96], cut[96];
-        bool ticked;
-        snprintf(label, sizeof label, "%s", i ? "No" : "Yes");
-        for (int k = 0; num > 0 && k < q->noptions; k++)
-            if (q->options[k].number == num)
-                option_parts(&q->options[k], &ticked, label, sizeof label);
-        d->set_foreground(i ? LCD_RGBPACK(51, 22, 22) : LCD_RGBPACK(28, 44, 30));
-        d->fillrect(x, y, bw, h);
-        d->set_foreground(c);
-        d->drawrect(x, y, bw, h);
-        const char *arrow = i ? "▶" : "◀";
-        int aw = text_w(d, arrow);
-        fit(cut, sizeof cut, label, bw - aw - 22);
-        int tw = text_w(d, cut), x0 = x + (bw - aw - 6 - tw) / 2;
-        int ty = y + (h - USE_LINE) / 2 + 2;
-        text_at(d, i ? x0 + tw + 6 : x0, ty, c, arrow);
-        text_at(d, i ? x0 : x0 + aw + 6, ty, USE_TEXT, cut);
-    }
-}
-
-/* The first options, numbered in boxes, the last saying how many more */
-static void q_preview(struct screen *d, struct viewport *vp,
-                      const struct hr_question *q, int y, int shown)
-{
-    for (int i = 0; i < shown; i++, y += USE_LINE)
-    {
-        const struct hr_option *o = &q->options[i];
-        char label[96], more[8] = "", num[4], cut[128];
-        bool ticked;
-        const char *detail = option_parts(o, &ticked, label, sizeof label);
-        if (detail)
-            snprintf(cut, sizeof cut, "%s — %s", label, detail);
-        else
-            snprintf(cut, sizeof cut, "%s", label);
-        if (i == shown - 1 && q->noptions > shown)
-            snprintf(more, sizeof more, "+%d", q->noptions - shown);
-        int mw = more[0] ? text_w(d, more) + 8 : 0;
-        snprintf(num, sizeof num, "%d", o->number % 100);
-        d->set_foreground(Q_FAINT);
-        d->drawrect(Q_MARGIN, y + 2, 17, 17);
-        text_at(d, Q_MARGIN + (17 - text_w(d, num)) / 2 + 1, y, USE_DIM, num);
-        fit(cut, sizeof cut, cut, vp->width - 2 * Q_MARGIN - 25 - mw);
-        text_at(d, Q_MARGIN + 25, y, USE_SOFT, cut);
-        if (more[0])
-            text_at(d, vp->width - Q_MARGIN - mw + 8, y, Q_FAINT, more);
-    }
-}
-
-static void draw_question_overlay(void)
-{
-    struct screen *d = &screens[SCREEN_MAIN];
-    /* init_viewport reads buffer before applying the fullscreen geometry. */
-    struct viewport full = {0};
-    viewport_set_fullscreen(&full, SCREEN_MAIN);
-    full.font = FONT_UI;
-    d->set_viewport(&full);
-    d->set_background(LCD_BLACK);
-    d->clear_viewport();
-    d->set_drawmode(DRMODE_FG);
-    int y = view == VIEW_CONFIRM ? Q_HEAD : q_header(d, &full);
-    int bar = full.height - Q_BAR;
-    const struct hr_question *q = current_question();
-    if (view == VIEW_CONFIRM)
-    {
-        static const char *const keys[] = { "SELECT", "Confirm",
-                                           "MENU", "Cancel" };
-        char prompt[80];
-        snprintf(prompt, sizeof prompt, "Interrupt %s?",
-                 agent_name(&detail_agent));
-        struct dialog_text_line lines[4];
-        int n = dialog_wrap_text(prompt, full.width - 2 * Q_MARGIN, FONT_UI,
-                                 lines, 4);
-        for (int i = 0; i < n; i++)
-        {
-            char line[80];
-            snprintf(line, sizeof line, "%.*s", lines[i].len, lines[i].str);
-            text_at(d, Q_MARGIN, y + i * USE_LINE, USE_TEXT, line);
-        }
-        q_keys(d, &full, 2, keys);
-    }
-    else if (view == VIEW_INPUT)
-    {
-        static const char *const keys[] = { "SELECT", "Send", "MENU", "Cancel" };
-        bool t3 = is_t3(question_pane);
-        char line[124];
-        text_at(d, Q_MARGIN, y, USE_DIM,
-                fit(line, sizeof line, q && q->nlines ? q->lines[q->nlines - 1]
-                                                      : question_line,
-                    full.width - 2 * Q_MARGIN));
-        y += USE_LINE + 6;
-        struct viewport box = full;
-        box.x = Q_MARGIN;
-        box.width = full.width - 2 * Q_MARGIN;
-        if (!detail_ready)
-            text_at(d, Q_MARGIN, y, USE_DIM, "Opening the input…");
-        else if (t3)
-        {
-            d->set_viewport(&box);
-            draw_input(d, &box, y, t3_input, t3_input + strlen(t3_input),
-                       USE_TEXT, USE_DIM);
-            d->set_viewport(&full);
-            d->set_drawmode(DRMODE_FG);
-        }
-        else if (model.detail_valid && !strcmp(model.detail_pane, question_pane))
-        {
-            const struct hr_detail *det = &model.detail;
-            d->set_viewport(&box);
-            if (!det->input[0])
-                text_at(d, INPUT_PAD + 1, y + INPUT_PAD, Q_FAINT,
-                        "Hold PLAY and speak");
-            draw_input(d, &box, y, det->input,
-                       det->input + hr_utf8_offset(det->input, det->cursor),
-                       USE_TEXT, USE_DIM);
-            d->set_viewport(&full);
-            d->set_drawmode(DRMODE_FG);
-        }
-        int ky = bar - USE_LINE - 6;
-        if (t3)
-            text_at(d, Q_MARGIN, ky, USE_DIM, "RIGHT: Edit text");
-        else
-        {
-            draw_mic(d, Q_MARGIN, ky + 2, talk_held ? Q_AMBER : USE_DIM);
-            text_at(d, Q_MARGIN + 18, ky, USE_DIM,
-                    "Hold PLAY: speak · LEFT: delete");
-        }
-        q_keys(d, &full, 2, keys);
-    }
-    else if (q && q->yes && q->no)
-    {
-        static const char *const alert_keys[] = { "SELECT", "All options", "MENU", "Ignore" };
-        static const char *const page_keys[] = { "MENU", "Back" };
-        int bh = 46, by = bar - bh - 10;
-        q_body(d, &full, y, by - 6);
-        q_buttons(d, &full, q, by, bh);
-        if (view == VIEW_ALERT)
-            q_keys(d, &full, 2, alert_keys);
-        else
-            q_keys(d, &full, 1, page_keys);
+        d->set_foreground(accent);
+        fill_round_rect(d, x, y, w, h, radius);
+        fg = color_fit_contrast(ui_theme_rgb565(UI_COLOR_MODAL_SELECTED_TEXT),
+                                accent, 450);
     }
     else
     {
-        static const char *const keys[] = { "SELECT", "Answer", "MENU", "Ignore" };
-        int shown = q ? MIN(q->noptions, Q_PREVIEW) : 0;
-        int oy = bar - 6 - shown * USE_LINE;
-        q_body(d, &full, y, oy - 6);
-        if (shown)
-            q_preview(d, &full, q, oy, shown);
-        q_keys(d, &full, 2, keys);
+        d->set_foreground(accent);
+        draw_round_rect(d, x, y, w, h, radius, 1);
+        fg = color_fit_contrast(accent, bg, 450);
     }
-    d->set_drawmode(DRMODE_SOLID);
-    d->update_viewport();
-    d->set_viewport(NULL);
+    text_at(d, x + (w - text_w(d, label)) / 2,
+            y + (h - font_get(agents_body_font)->height) / 2, fg, label);
+}
+
+static void draw_actions_body(struct screen *d, struct viewport *vp, int sel)
+{
+    unsigned bg = ui_theme_rgb565(UI_COLOR_MODAL_BG);
+    unsigned fg = ui_theme_rgb565(UI_COLOR_MODAL_FG);
+    unsigned muted = color_fit_contrast(ui_theme_rgb565(UI_COLOR_MUTED), bg, 450);
+    unsigned edge = ui_theme_rgb565(UI_COLOR_MODAL_BORDER);
+    int h = font_get(vp->font)->height;
+    text_at(d, Q_MARGIN, 4, fg, str(LANG_AGENTS_ACTIONS));
+    char state[48], age[16];
+    snprintf(state, sizeof state, "%s%s%s", status_word(agent_state(&detail_agent)),
+             detail_age() >= 0 ? " · " : "",
+             detail_age() >= 0 ? fmt_age(age, sizeof age, detail_age()) : "");
+    text_at(d, vp->width - Q_MARGIN - text_w(d, state), 4, muted, state);
+    d->set_foreground(edge);
+    d->hline(1, vp->width - 2, 26);
+    int shown = (vp->height - 28) / ACTION_ROW_HEIGHT;
+    int first = MAX(0, MIN(sel - shown + 1, nrows - shown));
+    for (int i = first; i < nrows && i < first + shown; i++)
+    {
+        const struct row *r = &rows[i];
+        int y = 28 + (i - first) * ACTION_ROW_HEIGHT;
+        bool selected = i == sel;
+        unsigned ink = fg;
+        if (selected)
+        {
+            unsigned fill = ui_theme_rgb565(UI_COLOR_SELECTION);
+            d->set_foreground(fill);
+            if (agents_fruit_nav())
+            {
+                d->fillrect(2, y, vp->width - 4, ACTION_ROW_HEIGHT - 1);
+                ink = color_fit_contrast(ui_theme_rgb565(UI_COLOR_SELECTED_TEXT),
+                                         fill, 450);
+            }
+            else
+                d->fillrect(3, y + 4, 3, ACTION_ROW_HEIGHT - 8);
+        }
+        char buf[100];
+        const char *label = row_text(i, buf, sizeof buf);
+        bool action = r->kind == ROW_ACTION;
+        bool preset = action && preset_action(&model.actions[r->index]);
+        bool confirm = action && confirm_action_required(&model.actions[r->index]);
+        if (preset)
+        {
+            snprintf(buf, sizeof buf, "› %s", label);
+            label = buf;
+            if (!i || rows[i - 1].kind != ROW_ACTION ||
+                !preset_action(&model.actions[rows[i - 1].index]))
+            {
+                d->set_foreground(edge);
+                d->hline(Q_MARGIN, vp->width - Q_MARGIN - 1, y);
+            }
+        }
+        int ty = y + (ACTION_ROW_HEIGHT - h) / 2;
+        int x = Q_MARGIN;
+        if (r->kind == ROW_VOICE)
+        {
+            draw_mic(d, x, y + 3, ink);
+            x += 16;
+        }
+        const char *tag = str(LANG_AGENTS_CONFIRM_TAG);
+        int tag_w = confirm ? text_w(d, tag) : 0;
+        modal_label(d, x, ty, vp->width - x - Q_MARGIN - (tag_w ? tag_w + 8 : 0),
+                    ink, label);
+        if (confirm)
+            text_at(d, vp->width - Q_MARGIN - tag_w, ty,
+                    selected && agents_fruit_nav() ? ink : muted, tag);
+    }
+    if (nrows > shown)
+    {
+        int track = vp->height - 32;
+        int thumb = track * shown / nrows;
+        d->set_foreground(edge);
+        d->fillrect(vp->width - 4, 28 + (track - thumb) * first / (nrows - shown),
+                    2, thumb);
+    }
+}
+
+static void draw_overlay_body(struct screen *d, struct viewport *vp, int sel)
+{
+    unsigned bg = ui_theme_rgb565(UI_COLOR_MODAL_BG);
+    unsigned fg = ui_theme_rgb565(UI_COLOR_MODAL_FG);
+    unsigned border = ui_theme_rgb565(UI_COLOR_MODAL_BORDER);
+    unsigned accent = ui_theme_rgb565(UI_COLOR_MODAL_ACCENT);
+    unsigned muted = color_fit_contrast(ui_theme_rgb565(UI_COLOR_MUTED), bg, 450);
+    unsigned danger = color_fit_contrast(DOT_CORAL, bg, 450);
+    bool fruit = agents_fruit_nav();
+    const struct hr_question *q = current_question();
+    int width = vp->width - 2 * Q_MARGIN;
+    int body_font = vp->font;
+    d->set_foreground(bg);
+    int radius = fruit && vp->buffer == &lcd_framebuffer_default ? 6 : 0;
+    fill_round_rect(d, 0, 0, vp->width, vp->height, radius);
+    d->set_foreground(border);
+    int stroke = MAX(1, (int)ui_theme_metric(UI_METRIC_MODAL_BORDER_WIDTH));
+    draw_round_rect(d, 0, 0, vp->width, vp->height, radius, stroke);
+
+    if (view == VIEW_ACTIONS)
+    {
+        draw_actions_body(d, vp, sel);
+        return;
+    }
+    if (view == VIEW_CONFIRM)
+    {
+        char title[64], subtitle[112];
+        snprintf(title, sizeof title, "%s?", confirm_action.label);
+        const struct hr_workspace *w = find_space(space_id);
+        snprintf(subtitle, sizeof subtitle, "%s%s%s", agent_name(&detail_agent),
+                 w ? " · " : "", w ? w->label : "");
+        d->set_foreground(danger);
+        d->fillrect(1, 1, vp->width - 2, 3);
+        if (font_get_ui_bold() >= 0)
+            vp->font = font_get_ui_bold();
+        modal_label(d, Q_MARGIN, 12, width, fg, title);
+        vp->font = body_font;
+        modal_label(d, Q_MARGIN, 36, width, muted, subtitle);
+        int bw = (width - 8) / 2;
+        modal_button(d, Q_MARGIN, 63, bw, 35, str(LANG_DIAG_CANCEL),
+                     accent, !confirm_selected);
+        modal_button(d, Q_MARGIN + bw + 8, 63, bw, 35,
+                     str(!strcmp(confirm_action.id, "interrupt")
+                         ? LANG_AGENTS_INTERRUPT : LANG_AGENTS_CONFIRM),
+                     danger, confirm_selected);
+        modal_footer(d, vp, fruit ? str(LANG_AGENTS_CONFIRM_WHEEL) :
+                                   str(LANG_AGENTS_CONFIRM_ARROWS));
+        return;
+    }
+
+    if (view == VIEW_INPUT)
+    {
+        modal_label(d, Q_MARGIN, 8, width, fg, question_agent);
+        modal_label(d, Q_MARGIN, 35, width, muted, question_line);
+        if (detail_ready && model.detail_valid && !strcmp(model.detail_pane, question_pane))
+        {
+            const struct hr_detail *det = &model.detail;
+            struct viewport box = *vp;
+            box.x += Q_MARGIN;
+            box.width = width;
+            d->set_viewport(&box);
+            draw_input(d, &box, 63, det->input,
+                       det->input + hr_utf8_offset(det->input, det->cursor), fg, muted);
+            d->set_viewport(vp);
+        }
+        modal_footer(d, vp, str(LANG_AGENTS_SEND_CANCEL));
+        return;
+    }
+
+    if (!q)
+        return;
+    unsigned stripe = !strncmp(q->id, "t3a", 3) ? DOT_RED :
+                      color_fit_contrast(USE_WARN, bg, 450);
+    d->set_foreground(stripe);
+    d->fillrect(1, 1, vp->width - 2, 3);
+    draw_disc(d, Q_MARGIN, 12, stripe);
+    const struct hr_workspace *w = find_space(q->workspace);
+    char title[60];
+    snprintf(title, sizeof title, "%s%s", is_t3(q->id) ? "T3 · " : "",
+             w ? w->label : q->agent);
+    bool separate_title = w && q->agent[0];
+    if (font_get_ui_bold() >= 0)
+        vp->font = font_get_ui_bold();
+    modal_label(d, Q_MARGIN + 14, 6, separate_title ? width / 2 - 14 :
+                width - 14, fg, title);
+    vp->font = body_font;
+    if (separate_title)
+    {
+        char thread[60];
+        fit(thread, sizeof thread, q->agent, width / 2 - 4);
+        text_at(d, vp->width - Q_MARGIN - text_w(d, thread), 7, muted, thread);
+    }
+    d->set_foreground(border);
+    d->hline(Q_MARGIN, vp->width - Q_MARGIN - 1, 29);
+
+    join_question(q);
+    const char *body = question_text;
+    int y = 38;
+    if (q->nlines > 1 && text_w(d, q->lines[0]) < width * 3 / 5)
+    {
+        modal_label(d, Q_MARGIN + 5, y, width - 10, stripe, q->lines[0]);
+        y += USE_LINE + 2;
+        body += strlen(q->lines[0]);
+        while (*body == ' ' || *body == '\n')
+            body++;
+    }
+    int by = vp->height - KEYBAR - (fruit ? 78 : 57);
+    d->set_foreground(border);
+    d->drawrect(Q_MARGIN, y - 2, width, MAX(22, by - y - 3));
+    struct dialog_text_line lines[4];
+    int count = dialog_wrap_text(body, width - 12, vp->font, lines, 4);
+    int room = MAX(1, MIN(3, (by - y - 5) / USE_LINE));
+    for (int i = 0; i < count && i < room; i++)
+    {
+        char line[160];
+        snprintf(line, sizeof line, "%.*s%s", MIN(lines[i].len, 148), lines[i].str,
+                 i == room - 1 && count > room ? "…" : "");
+        modal_label(d, Q_MARGIN + 6, y + i * USE_LINE, width - 12, fg, line);
+    }
+    if (quick_choice(q, false) && quick_choice(q, true))
+    {
+        int bw = (width - 8) / 2;
+        char allow[48], deny[48];
+        snprintf(allow, sizeof allow, "%s%s", fruit ? "" : "‹ ",
+                 str(LANG_AGENTS_ALLOW));
+        snprintf(deny, sizeof deny, "%s%s", str(LANG_AGENTS_DENY),
+                 fruit ? "" : " ›");
+        modal_button(d, Q_MARGIN, by, bw, 36, allow,
+                     color_fit_contrast(DOT_GREEN, bg, 450), fruit && alert_choice == 0);
+        modal_button(d, Q_MARGIN + bw + 8, by, bw, 36, deny,
+                     danger, fruit && alert_choice == 1);
+    }
+    if (fruit)
+        modal_button(d, Q_MARGIN, by + 41, width, 25, str(LANG_AGENTS_ALL_OPTIONS),
+                     accent, alert_choice == 2);
+    modal_footer(d, vp, fruit ? str(LANG_AGENTS_ALERT_WHEEL) :
+                               str(LANG_AGENTS_ALERT_ALL));
+}
+
+static void draw_question_overlay(struct gui_synclist *list, int motion)
+{
+    struct screen *d = &screens[SCREEN_MAIN];
+    enum view overlay = view;
+    int sel = gui_synclist_get_sel_pos(list);
+    bool inhibited = ui_flush_inhibited();
+    ui_inhibit_flush(true);
+    if (overlay == VIEW_ACTIONS || overlay == VIEW_CONFIRM)
+    {
+        view = VIEW_DETAIL;
+        list_chrome(list);
+        gui_synclist_set_nb_items(list, 0);
+        draw_detail(list);
+    }
+    else
+    {
+        view = question_from == VIEW_ACTIONS ? VIEW_DETAIL : question_from;
+        build_rows(list);
+        gui_synclist_set_nb_items(list, nrows);
+        int i = 0;
+        while (i < nrows && (rows[i].kind != question_from_row.kind ||
+                             strcmp(rows[i].id, question_from_row.id)))
+            i++;
+        gui_synclist_select_item(list, i < nrows ? i : 0);
+        gui_synclist_set_title(list, view_title(), Icon_NOICON);
+        if (view == VIEW_DETAIL) draw_detail(list);
+        else if (view == VIEW_USAGE) draw_usage(list);
+        else gui_synclist_draw(list);
+    }
+    view = overlay;
+    build_rows(list);
+    gui_synclist_set_nb_items(list, nrows);
+    gui_synclist_select_item(list, sel);
+    gui_synclist_set_title(list, view_title(), Icon_NOICON);
+    if (view == VIEW_CONFIRM)
+    {
+        struct viewport under = {0};
+        viewport_set_fullscreen(&under, SCREEN_MAIN);
+        under.y = LCD_HEIGHT - 194;
+        under.height = 192;
+        under.font = agents_body_font;
+        under.drawmode = DRMODE_FG;
+        under.x = 8;
+        under.width = LCD_WIDTH - 16;
+        struct viewport *previous = d->set_viewport(&under);
+        view = VIEW_ACTIONS;
+        draw_overlay_body(d, &under, sel);
+        view = overlay;
+        d->set_viewport(previous);
+    }
+    ui_inhibit_flush(inhibited);
+
+    struct viewport card = {0};
+    viewport_set_fullscreen(&card, SCREEN_MAIN);
+    card.drawmode = DRMODE_FG;
+    card.font = agents_body_font;
+    card.width = view == VIEW_CONFIRM ? 276 : LCD_WIDTH - 16;
+    card.height = view == VIEW_CONFIRM ? 132 : view == VIEW_ACTIONS ? 192 : LCD_HEIGHT - 22;
+    card.x = (LCD_WIDTH - card.width) / 2;
+    card.y = view == VIEW_ACTIONS ? LCD_HEIGHT - card.height - 2 :
+                                  (LCD_HEIGHT - card.height) / 2;
+    int handle = motion && !inhibited && ui_theme_duration(16) ?
+        core_alloc_free_space(FRAMEBUFFER_SIZE + card.width * card.height * sizeof(fb_data)) : 0;
+    if (handle > 0)
+    {
+        fb_data *back = core_get_data_pinned(handle);
+        fb_data *tile = back + LCD_WIDTH * LCD_HEIGHT;
+        memcpy(back, lcd_framebuffer_default.fb_ptr, FRAMEBUFFER_SIZE);
+        struct frame_buffer_t buffer = {
+            .fb_ptr = tile, .stride = card.width, .elems = card.width * card.height,
+        };
+        struct viewport local = card;
+        local.x = local.y = 0;
+        local.buffer = &buffer;
+        struct viewport *previous = d->set_viewport(&local);
+        draw_overlay_body(d, &local, sel);
+        d->set_viewport(previous);
+        struct ui_sheet sheet = { .light = UI_FULL_OPACITY };
+        if (motion < 0)
+            sheet.tween.from = sheet.tween.to = 1024;
+        struct ui_rect bounds = { card.x, card.y, card.width, card.height };
+        ui_sheet_begin(&sheet, motion > 0, "agents-modal");
+        do {
+            ui_sheet_paint(&sheet, back, tile, bounds, true);
+        } while (ui_sheet_wait(&sheet));
+        ui_sheet_cancel(&sheet);
+        memcpy(lcd_framebuffer_default.fb_ptr, back, FRAMEBUFFER_SIZE);
+        core_put_data_pinned(back);
+        core_free(handle);
+    }
+    if (motion < 0)
+        return;
+    fb_data *pixels = lcd_framebuffer_default.fb_ptr;
+    ui_blit_tint(pixels, pixels, LCD_WIDTH * LCD_HEIGHT, UI_FULL_OPACITY * 65 / 100,
+                 ui_theme_rgb565(UI_COLOR_DIM));
+    struct viewport *previous = d->set_viewport(&card);
+    draw_overlay_body(d, &card, sel);
+    d->set_viewport(previous);
+    ui_mark_dirty(SCREEN_MAIN);
+    ui_flush_dirty();
 }
 
 /* A microphone 11 pixels wide and 17 tall, its top left at x, y */
@@ -2152,46 +2852,66 @@ static bool talk_wanted(void)
 static void draw_talk(struct gui_synclist *list)
 {
     struct screen *d = &screens[SCREEN_MAIN];
-    struct viewport *vp = list->parent[SCREEN_MAIN];
+    struct viewport band = *list->parent[SCREEN_MAIN];
+    struct viewport *vp = &band;
+    vp->font = agents_small_font;
     char secs[12] = "";
     const char *text = talk_note;
-    unsigned colour = USE_TEXT, mic = USE_DIM;
+    unsigned bg = ui_theme_rgb565(UI_COLOR_MODAL_BG);
+    unsigned muted = color_fit_contrast(ui_theme_rgb565(UI_COLOR_MUTED), bg, 450);
+    unsigned colour = ui_theme_rgb565(UI_COLOR_MODAL_FG), mic = muted;
+    unsigned err = color_fit_contrast(DOT_CORAL, bg, 450);
+    char listening[64];
     /* Not held, a recording is shown only while V says one runs */
     bool recording = talk_held ? !talk_failed && model.voice != 'i' :
                      !talk_req[0] && (!talk_note[0] ||
                                       TIME_AFTER(current_tick, talk_until));
     if (recording)
     {
-        text = "Talking…";
-        mic = USE_FULL;
-        snprintf(secs, sizeof secs, "%lds", (current_tick - talk_since) / HZ);
+        text = str(LANG_AGENTS_TALKING);
+        mic = err;
+        snprintf(secs, sizeof secs, str(LANG_AGENTS_SECONDS),
+                 (current_tick - talk_since) / HZ);
+        if (talk_toggle)
+        {
+            snprintf(listening, sizeof listening, str(LANG_AGENTS_LISTENING), secs);
+            text = listening;
+            secs[0] = '\0';
+        }
     }
     else if (talk_held && !talk_failed)
-        text = "Stopped on the computer";
+        text = str(LANG_AGENTS_STOPPED_COMPUTER);
     else if (!talk_held && talk_req[0] && !(talk_t3 && talk_failed))
     {
-        text = "Sending…";
-        colour = USE_DIM;
+        text = str(LANG_AGENTS_SENDING);
+        colour = muted;
     }
     else if (talk_failed)
-        colour = USE_FULL;
+        mic = colour = err;
     d->set_viewport(vp);
     unsigned fg = vp->fg_pattern;
     int y = vp->height - TALK_BAND;
     int h = font_get(vp->font)->height;
-    d->set_foreground(LCD_RGBPACK(28, 28, 28));
+    d->set_foreground(bg);
     d->fillrect(0, y, vp->width, TALK_BAND);
     d->set_drawmode(DRMODE_FG);
-    d->set_foreground(mic);
+    d->set_foreground(ui_theme_rgb565(UI_COLOR_MODAL_BORDER));
     d->hline(0, vp->width - 1, y);
+    if (talk_failed)
+    {
+        d->set_foreground(err);
+        d->fillrect(0, y + 1, 3, TALK_BAND - 1);
+    }
     draw_mic(d, 8, y + (TALK_BAND - 17) / 2, mic);
-    int sw = secs[0] ? text_w(d, secs) : 0;
-    char fitted[64];
+    const char *controls = recording && talk_toggle ?
+                           (const char *)str(LANG_AGENTS_SEND_CANCEL) : secs;
+    int sw = controls[0] ? text_w(d, controls) : 0;
+    char fitted[86];
     text_at(d, 28, y + (TALK_BAND - h) / 2, colour,
-            fit(fitted, sizeof fitted, text, vp->width - 28 - sw - 16));
-    if (secs[0])
-        text_at(d, vp->width - 8 - sw, y + (TALK_BAND - h) / 2, USE_SOFT,
-                secs);
+            fit_in(fitted, sizeof fitted, text, vp->width - 28 - sw - 16,
+                   vp->font));
+    if (controls[0])
+        text_at(d, vp->width - 8 - sw, y + (TALK_BAND - h) / 2, muted, controls);
     d->set_drawmode(DRMODE_SOLID);
     d->set_foreground(fg);
     d->update_viewport_rect(0, y, vp->width, TALK_BAND);
@@ -2223,7 +2943,8 @@ static void talk_result(const char *text, bool failed)
 {
     snprintf(talk_note, sizeof talk_note, "%s", text);
     talk_failed = failed;
-    talk_until = current_tick + (failed ? 3 * HZ : 2 * HZ);
+    talk_discarded = false;
+    talk_until = current_tick + (failed ? 5 * HZ / 2 : 2 * HZ);
 }
 
 /* Play pressed: start recording on the computer */
@@ -2232,11 +2953,8 @@ static void start_talk(struct gui_synclist *list, bool remote)
     char target[24];
     if (talk_held || view == VIEW_ACTIONS || view == VIEW_CONFIRM)
         return;
-    if (podlink_state() != PODLINK_CONNECTED || !model.hello)
-    {
-        talk_result("No link to the computer", true);
+    if (!mutating_ready())
         return;
-    }
     if (nout >= OUTBOX - 1)
         return; /* Keep one slot for vu/vc while recording. */
     char *slot = outbox_slot();
@@ -2244,14 +2962,16 @@ static void start_talk(struct gui_synclist *list, bool remote)
         return;
     talk_target(list, target, sizeof target);
     take_req(talk_req, sizeof talk_req);
-    talk_t3 = is_t3(target);
+    talk_t3 = t3_mode() || is_t3(target) || !strncmp(target, "w:t3", 4);
     strcpy(t3_talk_start, talk_t3 ? talk_req : "");
     snprintf(slot, sizeof outbox[0], "vd\t%s\t%s", talk_req, target);
     talk_req_up = false;
     talk_held = true;
     talk_remote = remote;
+    talk_select = talk_toggle = false;
     talk_discarded = false;
-    agents_shortcut_talking(true);
+    if (!agents_fruit_nav())
+        agents_shortcut_talking(true);
     talk_since = current_tick;
     talk_until = current_tick + TALK_REPLY;
     talk_note[0] = '\0';
@@ -2264,7 +2984,7 @@ static void finish_talk(bool discard)
 {
     if (!talk_held)
         return;
-    talk_held = false;
+    talk_held = talk_toggle = talk_select = false;
     talk_discarded = discard;
     if (discard)
     {
@@ -2287,9 +3007,16 @@ static void finish_talk(bool discard)
 
 static bool talk_is_short(void)
 {
+    if (talk_select || talk_toggle) return false;
     unsigned long limit = talk_remote ? (3 * HZ + 9) / 10 :
                                        (3 * HZ + 19) / 20;
     return (unsigned long)current_tick - (unsigned long)talk_since < limit;
+}
+
+static void agents_playback(int button)
+{
+    if (!cider_wps_action(button))
+        default_event_handler(button);
 }
 
 static void finish_native_play(void)
@@ -2297,12 +3024,13 @@ static void finish_native_play(void)
     bool tap = native_play_pending &&
                (unsigned long)current_tick - native_play_at < (3 * HZ + 19) / 20;
     native_play_pending = false;
-    finish_talk(talk_is_short());
+    if (talk_held && !talk_select && !talk_toggle)
+        finish_talk(talk_is_short());
     if (tap)
     {
         talk_note[0] = '\0';
         talk_failed = false;
-        default_event_handler(BUTTON_MULTIMEDIA_PLAYPAUSE);
+        agents_playback(BUTTON_MULTIMEDIA_PLAYPAUSE);
     }
 }
 
@@ -2344,7 +3072,7 @@ static void send_key(const char *key)
         return;
     if (podlink_state() != PODLINK_CONNECTED || !model.hello)
     {
-        talk_result("No link to the computer", true);
+        talk_result(str(LANG_AGENTS_NO_LINK), true);
         return;
     }
     hr_keys_add(&key_runs, key);
@@ -2376,7 +3104,7 @@ static bool take_focus_result(void)
         return false;
     model.result_new = false;
     focus_req[0] = '\0';
-    if (!model.result_ok)
+    if (!model.result_ok && strcmp(model.result_text, "Focus superseded"))
         talk_result(model.result_text, true);
     if (focus_for_detail)
     {
@@ -2389,36 +3117,60 @@ static bool take_focus_result(void)
     return true;
 }
 
-/* A pure two-choice page keeps the large buttons and never scrolls a list. */
-static bool question_binary_page(void)
+/* tc 1 daemons omit quick choices for T3 approvals. Only map the
+ * standard, unambiguous labels; other policies stay in All options. */
+static int quick_choice(const struct hr_question *q, bool deny)
 {
-    const struct hr_question *q = current_question();
-    return view == VIEW_QUESTION && q && q->yes && q->no &&
-           q->noptions == 2 && !q->options[0].custom && !q->options[1].custom;
+    if (!q || q->multi)
+        return 0;
+    int explicit = deny ? q->no : q->yes;
+    if (explicit && !is_t3(q->id))
+        return explicit;
+    if (explicit)
+        for (int i = 0; i < q->noptions; i++)
+            if (q->options[i].number == explicit && !q->options[i].custom)
+                return explicit;
+    if (strncmp(q->id, "t3a", 3))
+        return 0;
+    for (int i = 0; i < q->noptions; i++)
+    {
+        const char *label = q->options[i].label;
+        if (q->options[i].custom)
+            continue;
+        if (deny ? (!strcasecmp(label, "Decline") || !strcasecmp(label, "Deny")) :
+                   (!strcasecmp(label, "Approve") || !strcasecmp(label, "Allow once") ||
+                    !strcasecmp(label, "Allow")))
+            return q->options[i].number;
+    }
+    return 0;
 }
 
-/* Focus herdr workspaces, panes and T3 threads as the wheel moves. */
+/* Focus herdr workspaces and panes as the wheel moves */
 static void want_focus(struct gui_synclist *list)
 {
     int sel = gui_synclist_get_sel_pos(list);
     const struct row *r = sel >= 0 && sel < nrows ? &rows[sel] : NULL;
-    bool focusable = r && ((view == VIEW_SPACES && r->kind == ROW_SPACE &&
-                            !is_t3(r->id)) ||
-                           (view == VIEW_AGENTS && r->kind == ROW_AGENT));
+    bool focusable = r && !is_t3(r->id) &&
+                     ((view == VIEW_SPACES && r->kind == ROW_SPACE) ||
+                      (view == VIEW_AGENTS && r->kind == ROW_AGENT));
     snprintf(focus_want, sizeof focus_want, "%s", focusable ? r->id : "");
+    focus_at = current_tick;
 }
 
 /* Forget the wanted and the done focus: the view has changed */
 static void reset_focus(void)
 {
     focus_want[0] = focus_done[0] = '\0';
+    focus_at = current_tick;
 }
 
 /* Send the wanted focus when no request is out and Play is up with its
  * result in */
 static void send_wanted_focus(void)
 {
-    if (!focus_want[0] || focus_req[0] || question_id[0] ||
+    if (!focus_want[0] || TIME_BEFORE(current_tick, focus_at) ||
+        podlink_state() != PODLINK_CONNECTED || !model.hello ||
+        link_stale() || t3_unavailable() || focus_req[0] || question_id[0] ||
         talk_held || talk_req[0])
         return;
     if (strcmp(focus_want, focus_done))
@@ -2443,7 +3195,13 @@ static bool take_talk_result(void)
             talk_req[0] = '\0';
         model.result_new = false;
         if (!model.result_ok && !talk_discarded)
-            talk_result(model.result_text, true);
+        {
+            talk_held = talk_toggle = talk_select = false;
+            agents_shortcut_talking(false);
+            talk_result(!strcmp(model.result_text, "Voice cannot reach T3") ?
+                        (const char *)str(LANG_AGENTS_VOICE_UNAVAILABLE) :
+                        model.result_text, true);
+        }
         return true;
     }
     if (!talk_req[0] || strcmp(model.result_req, talk_req))
@@ -2485,7 +3243,7 @@ static void update_volume_mode(void)
         volume_paging = want;
     }
     iap_agents_volume_host_keys(view == VIEW_USAGE ||
-        (view == VIEW_DETAIL && !is_t3(detail_pane)));
+        (!agents_fruit_nav() && view == VIEW_DETAIL && !is_t3(detail_pane)));
 #endif
 }
 
@@ -2493,17 +3251,33 @@ static void update_volume_mode(void)
  * on. In the question view the rows above it stay in view as far as they
  * fit, so a question is read from its start; in a list the selection goes
  * to the middle. top, when not -1, is the row to keep at the top instead. */
-static void show_at(struct gui_synclist *list, int select, int top)
+static void show_rows(struct gui_synclist *list, int select, int top)
 {
     update_volume_mode();
-    build_rows(list);
     gui_synclist_set_nb_items(list, nrows);
     gui_synclist_set_title(list, view_title(), Icon_NOICON);
+    if (select < 0)
+    {
+        select = 0;
+        for (int i = 0; i < nrows; i++)
+            if (rows[i].kind == ROW_AGENT || rows[i].kind == ROW_SPACE)
+            {
+                select = i;
+                break;
+            }
+    }
     while (select < nrows - 1 && !selectable(select))
         select++;
     if (select >= nrows)
         select = 0;
     gui_synclist_select_item(list, select);
+    if (view == VIEW_ALERT || view == VIEW_ACTIONS ||
+        view == VIEW_CONFIRM || view == VIEW_INPUT)
+    {
+        draw_question_overlay(list, modal_open);
+        modal_open = false;
+        return;
+    }
     settle_viewport(list);
     int lines = gui_synclist_get_nb_lines(list, SCREEN_MAIN);
     if (top < 0)
@@ -2514,17 +3288,13 @@ static void show_at(struct gui_synclist *list, int select, int top)
     else if (view == VIEW_DETAIL)
         draw_detail(list);
     else
-    {
         gui_synclist_draw(list);
-        if (view == VIEW_ALERT || view == VIEW_INPUT || view == VIEW_CONFIRM ||
-            question_binary_page())
-            draw_question_overlay();
-    }
 }
 
 static void show(struct gui_synclist *list, int select)
 {
-    show_at(list, select, -1);
+    build_rows(list);
+    show_rows(list, select, -1);
 }
 
 /* Rebuild the rows, keeping the selection on the same row when it is still
@@ -2549,9 +3319,10 @@ static void show_same(struct gui_synclist *list)
         i++;
     /* A row that has not moved keeps the view where the reader left it */
     if (i < nrows)
-        show_at(list, i, i == sel ? top : -1);
+        show_rows(list, i, i == sel ? top : -1);
     else
-        show(list, 0);
+        show_rows(list, view == VIEW_SPACES || view == VIEW_AGENTS ?
+                  MIN(sel, nrows - 1) : 0, -1);
 }
 
 /* Rebuild and draw, selecting the row that stands for r when it is still
@@ -2563,8 +3334,10 @@ static void show_row(struct gui_synclist *list, const struct row *r)
     while (i < nrows && (rows[i].kind != r->kind ||
                          strcmp(rows[i].id, r->id)))
         i++;
-    show(list, i < nrows ? i : 0);
+    show_rows(list, i < nrows ? i : -1, -1);
 }
+
+static void enter_answer(struct gui_synclist *list);
 
 /* The question view over the current view, which it goes back to, on the
  * row it was on */
@@ -2577,7 +3350,13 @@ static void open_question(struct gui_synclist *list,
     question_from_row = sel >= 0 && sel < nrows ? rows[sel] : (struct row){0};
     snprintf(question_saved_detail, sizeof question_saved_detail, "%s", detail_pane);
     question_choice = 0;
-    question_custom = question_closing = false;
+    question_custom = question_closing = question_resolving = false;
+    question_next_until = 0;
+    alert_at = current_tick;
+    alert_choice = 2;
+    alert_direction_ready = false;
+    /* A SELECT already down belongs to the view that was just covered. */
+    select_down = false;
     hr_popped_add(&popped, q->id);
     snprintf(question_pane, sizeof question_pane, "%s", q->pane);
     snprintf(question_id, sizeof question_id, "%s", q->id);
@@ -2585,18 +3364,25 @@ static void open_question(struct gui_synclist *list,
     snprintf(question_tab, sizeof question_tab, "%s",
              q->tab[0] ? q->tab : q->workspace);
     snprintf(question_line, sizeof question_line, "%s",
-             q->nlines ? q->lines[0] : "Question");
+             q->nlines ? q->lines[0] : (const char *)str(LANG_AGENTS_QUESTION));
     if (view == VIEW_SPACES || view == VIEW_AGENTS)
         focus_want[0] = '\0';
-    view = VIEW_ALERT;
-    show(list, 0);
+    if (!strncmp(q->id, "t3q", 3) && !(quick_choice(q, false) && quick_choice(q, true)))
+        enter_answer(list);
+    else
+    {
+        view = VIEW_ALERT;
+        modal_open = true;
+        show(list, 0);
+    }
 }
 
 static void leave_question(struct gui_synclist *list)
 {
     forget_keys();
     question_choice = 0;
-    question_custom = question_closing = false;
+    question_custom = question_closing = question_resolving = false;
+    question_next_until = 0;
     if (strcmp(detail_pane, question_saved_detail))
     {
         snprintf(detail_pane, sizeof detail_pane, "%s", question_saved_detail);
@@ -2620,17 +3406,14 @@ static void leave_question(struct gui_synclist *list)
     show_row(list, &question_from_row);
 }
 
-static void dismiss_question(struct gui_synclist *list)
+static void dismiss_question(void)
 {
-    if (!pending_req[0] && !strncmp(question_id, "t3q", 3) &&
-        current_question() &&
-        podlink_state() == PODLINK_CONNECTED)
-    {
-        char args[16];
-        snprintf(args, sizeof args, "%s\t-2", question_id);
-        queue_request("a", args, NULL);
-    }
-    leave_question(list);
+    if (pending_req[0] || question_resolving || strncmp(question_id, "t3q", 3) ||
+        !current_question() || !mutating_ready())
+        return;
+    char args[16];
+    snprintf(args, sizeof args, "%s\t-2", question_id);
+    question_closing = queue_request("a", args);
 }
 
 /* A question that has not popped up yet does so now, the oldest first and
@@ -2638,7 +3421,7 @@ static void dismiss_question(struct gui_synclist *list)
 static void pop_question(struct gui_synclist *list)
 {
     if (view == VIEW_QUESTION || view == VIEW_ALERT || view == VIEW_INPUT ||
-        talk_held ||
+        view == VIEW_ACTIONS || view == VIEW_CONFIRM || talk_held ||
         talk_req[0])
         return;
     const struct hr_question *q = hr_model_next_popup(&model, &popped);
@@ -2657,15 +3440,16 @@ static void pan(const void *from, const void *to, int direction)
     ui_theme_snapshot(&theme);
     if (ui_scene_automatic())
         ui_scene_interrupt();
-    ui_scene_capture_pan(&page_scene, from, to, direction,
-                         theme.metric[UI_METRIC_STATUS_HEIGHT]);
+    ui_scene_capture_timed_page(&page_scene, from, to, true, direction,
+                          theme.metric[UI_METRIC_STATUS_HEIGHT], ANIM_F(14));
 }
 
 static void slide(const void *from, const void *to, bool push)
 {
     if (ui_scene_automatic())
         ui_scene_interrupt();
-    ui_scene_capture(&page_scene, from, to, push);
+    ui_scene_capture_timed_page(&page_scene, from, to, push, 0, 0,
+                          push ? ANIM_F(18) : ANIM_F(15));
 }
 
 static int tab_index(void)
@@ -2677,9 +3461,8 @@ static int tab_index(void)
 
 static void open_usage(struct gui_synclist *list)
 {
-    /* Usage is the page to the left of the workspace list. */
+    /* Usage sits to the left of Agents in every theme. */
     pan(&spaces_page, &usage_page, -1);
-    usage_scroll = 0;
     int sel = gui_synclist_get_sel_pos(list);
     usage_from = sel >= 0 && sel < nrows ? rows[sel] : (struct row){0};
     view = VIEW_USAGE;
@@ -2693,7 +3476,7 @@ static void close_usage(struct gui_synclist *list)
 {
     pan(&usage_page, &spaces_page, 1);
     view = VIEW_SPACES;
-    key_runs.nruns = 0;
+    forget_keys();
     show_row(list, &usage_from);
 }
 
@@ -2704,13 +3487,29 @@ static void enter_space(struct gui_synclist *list, const char *ws)
     snprintf(space_id, sizeof space_id, "%s", ws);
     strcpy(space_tab, is_t3(space_id) ? "active" : "");
     if (is_t3(space_id))
+    {
         model.agents_valid = false;
+        filter_loading = true;
+    }
     subscribe(space_id, space_tab);
     if (!is_t3(space_id))
         queue_focus("fw", space_id, false);
     view = VIEW_AGENTS;
     reset_focus();
-    show(list, 0);
+    show(list, -1);
+}
+
+/* Ask for the thread list across projects once the daemon offers it */
+static void subscribe_threads(struct gui_synclist *list)
+{
+    if (!t3_flat() || space_id[0] || view != VIEW_SPACES)
+        return;
+    strcpy(space_id, T3_THREADS);
+    strcpy(space_tab, "active");
+    model.agents_valid = false;
+    filter_loading = true;
+    subscribe(space_id, space_tab);
+    show(list, -1);
 }
 
 /* Back to the spaces view, on the workspace's row */
@@ -2742,8 +3541,9 @@ static void select_tab(struct gui_synclist *list, int tab)
     }
     subscribe(space_id, space_tab);
     model.agents_valid = false;
+    filter_loading = is_t3(space_id);
     reset_focus();
-    show(list, 0);
+    show(list, -1);
 }
 
 static void switch_tab(struct gui_synclist *list, int dir)
@@ -2772,8 +3572,12 @@ static void back_from_tab(struct gui_synclist *list)
  * once the computer has shown the pane */
 static void open_detail(struct gui_synclist *list, const struct hr_agent *a)
 {
-    slide(&tab_page[tab_index()], &detail_page, true);
+    detail_from = view == VIEW_SPACES ? VIEW_SPACES : VIEW_AGENTS;
+    slide(detail_from == VIEW_SPACES ? (const void *)&spaces_page :
+          (const void *)&tab_page[tab_index()], &detail_page, true);
     detail_scroll = detail_scroll_max = 0;
+    detail_new = false;
+    detail_wheel_at = current_tick - HZ;
     memset(&detail_layout, 0, sizeof detail_layout);
     detail_body_avail = 0;
     snprintf(detail_pane, sizeof detail_pane, "%s", a->pane);
@@ -2794,10 +3598,11 @@ static void open_detail(struct gui_synclist *list, const struct hr_agent *a)
     show(list, 0);
 }
 
-/* Back to the agents view, on the agent's row */
+/* Back to the list the detail view opened from, on the agent's row */
 static void close_detail(struct gui_synclist *list)
 {
-    slide(&detail_page, &tab_page[tab_index()], false);
+    slide(&detail_page, detail_from == VIEW_SPACES ? (const void *)&spaces_page :
+          (const void *)&tab_page[tab_index()], false);
     struct row r = { .kind = ROW_AGENT };
     snprintf(r.id, sizeof r.id, "%s", detail_pane);
     subscribe_detail("");
@@ -2806,7 +3611,7 @@ static void close_detail(struct gui_synclist *list)
     detail_pane[0] = '\0';
     model.actions_target[0] = '\0';
     model.actions_valid = false;
-    view = VIEW_AGENTS;
+    view = detail_from;
     reset_focus();
     show_row(list, &r);
 }
@@ -2814,20 +3619,22 @@ static void close_detail(struct gui_synclist *list)
 /* Show the sheet only after its reply, so an older peer leaves RIGHT idle. */
 static void request_actions(void)
 {
-    if (!model.hello || podlink_state() != PODLINK_CONNECTED || talk_held ||
-        talk_req[0] || action_req[0] || model.actions_target[0])
+    if (talk_held || talk_req[0] || action_req[0] || model.actions_target[0] ||
+        !mutating_ready())
         return;
     char *slot = outbox_slot();
     if (!slot)
         return;
     strcpy(model.actions_target, detail_pane);
     model.actions_valid = false;
-    actions_until = current_tick + FOCUS_REPLY;
+    actions_until = current_tick + 2 * HZ;
     snprintf(slot, sizeof outbox[0], "ks\t%s", detail_pane);
 }
 
 static void close_actions(struct gui_synclist *list)
 {
+    if (model.actions_valid)
+        draw_question_overlay(list, -1);
     model.actions_target[0] = '\0';
     model.actions_valid = false;
     view = VIEW_DETAIL;
@@ -2838,14 +3645,25 @@ static void run_action(struct gui_synclist *list, int choice, bool confirmed)
 {
     if (!model.actions_valid || strcmp(model.actions_target, detail_pane) ||
         action_req[0] || choice < 0 || choice >= model.nactions ||
-        podlink_state() != PODLINK_CONNECTED)
+        !mutating_ready())
         return;
     const struct hr_action *a = &model.actions[choice];
-    if (a->confirm && !confirmed)
+    if (confirmed && (strcmp(a->id, confirm_action.id) ||
+                       strcmp(a->label, confirm_action.label)))
     {
+        close_actions(list);
+        talk_result(str(LANG_AGENTS_REQUEST_EXPIRED), true);
+        return;
+    }
+    if (confirm_action_required(a) && !confirmed)
+    {
+        confirm_action = *a;
         action_choice = choice;
+        action_row = gui_synclist_get_sel_pos(list);
+        confirm_selected = false;
         view = VIEW_CONFIRM;
-        show(list, 0);
+        modal_open = true;
+        show(list, action_row);
         return;
     }
     char *slot = outbox_slot();
@@ -2862,13 +3680,15 @@ static void run_action(struct gui_synclist *list, int choice, bool confirmed)
  * waiting question, or answer */
 static void enter_answer(struct gui_synclist *list)
 {
-    if (!current_question() || focus_req[0] || pending_req[0]) return;
-    forget_keys();
-    snprintf(detail_pane, sizeof detail_pane, "%s", question_pane);
-    detail_ready = is_t3(question_pane);
-    subscribe_detail(detail_pane);
-    if (!detail_ready)
+    if (!current_question() || pending_req[0]) return;
+    if (!is_t3(question_pane))
+    {
+        forget_keys();
+        snprintf(detail_pane, sizeof detail_pane, "%s", question_pane);
+        detail_ready = false;
+        subscribe_detail(detail_pane);
         queue_focus("fp", question_pane, true);
+    }
     view = VIEW_QUESTION;
     show(list, 0);
 }
@@ -2876,107 +3696,60 @@ static void enter_answer(struct gui_synclist *list)
 static void answer_number(int number)
 {
     const struct hr_question *q = current_question();
-    if (!q || !detail_ready || focus_req[0] || pending_req[0]) return;
+    if (!q || pending_req[0] || question_resolving ||
+        (!is_t3(q->id) && (!detail_ready || focus_req[0])) ||
+        !mutating_ready())
+        return;
     char args[32];
     question_custom = false;
     for (int i = 0; i < q->noptions; i++)
-        if (q->options[i].number == number) question_custom = q->options[i].custom;
+        if (q->options[i].number == number)
+            question_custom = q->options[i].custom;
+    if (question_custom && is_t3(q->id))
+        return;
     snprintf(args, sizeof args, "%s\t%d", q->id, number);
-    queue_request("a", args, NULL);
-    pending_answer = !q->multi || number == 0;
+    if (queue_request("a", args))
+        pending_answer = !q->multi || number == 0;
 }
 
 static void close_input(bool submit)
 {
     if (!detail_ready || pending_req[0] || focus_req[0]) return;
-    bool t3 = is_t3(question_pane);
-    if (t3 && submit && !t3_input[0]) return;
     /* Review must include every queued edit before Enter can be sent. */
     if (submit && (key_req[0] || key_runs.nruns)) return;
     finish_talk(true);
     forget_keys();
     char args[32];
     snprintf(args, sizeof args, "%s\t%s", question_id, submit ? "enter" : "esc");
-    queue_request("qi", args, t3 && submit ? t3_input : NULL);
-    question_closing = pending_req[0] != '\0';
+    question_closing = queue_request("qi", args);
 }
 
-static void edit_t3_input(struct gui_synclist *list)
+static void alert_activate(struct gui_synclist *list, int choice)
 {
-    ui_scene_cancel(&page_scene);
-    dialog_input(t3_input, sizeof t3_input);
-    for (char *p = t3_input; *p; p++)
-        if ((unsigned char)*p < ' ' || *p == 127)
-            *p = ' ';
-    input_top = 0;
-    show(list, 0);
-}
-
-static bool question_action(struct gui_synclist *list, int action)
-{
-        if (view == VIEW_ALERT || view == VIEW_INPUT || view == VIEW_QUESTION)
-        {
-            int raw;
-            int status = get_action_statuscode(&raw);
-            int left_mask = BUTTON_LEFT, right_mask = BUTTON_RIGHT;
-#ifdef IPOD_ACCESSORY_PROTOCOL
-            left_mask |= BUTTON_RC_LEFT;
-            right_mask |= BUTTON_RC_RIGHT;
-#endif
-            bool left = action == ACTION_STD_CANCEL && (raw & left_mask);
-            bool right = action == ACTION_STD_OK && (raw & right_mask);
-            bool select = action == ACTION_STD_OK && !right;
-            bool menu = (action == ACTION_STD_CANCEL || action == ACTION_STD_MENU) && !left;
-            const struct hr_question *q = current_question();
-            if (view == VIEW_ALERT)
-            {
-                if (menu && !pending_req[0]) dismiss_question(list);
-                else if (select) enter_answer(list);
-                else if ((left || right) && !(status & ACTION_REPEAT) && q && q->yes && q->no)
-                {
-                    if (!focus_req[0] && !pending_req[0])
-                    {
-                        question_choice = left ? q->yes : q->no;
-                        enter_answer(list);
-                    }
-                }
-                return true;
-            }
-            if (view == VIEW_INPUT)
-            {
-                if (menu) close_input(false);
-                else if (select && !talk_held && !talk_req[0]) close_input(true);
-                else if (is_t3(question_pane))
-                {
-                    if (right && !pending_req[0] && !question_closing)
-                        edit_t3_input(list);
-                }
-                else if (left && detail_ready && !question_closing) send_key("bs");
-                else if (action == ACTION_AGENTS_TALK || action == ACTION_AGENTS_REMOTE_TALK)
-                {
-                    if (detail_ready && !focus_req[0] && !question_closing)
-                        start_talk(list, action == ACTION_AGENTS_REMOTE_TALK);
-                }
-                else if (action == ACTION_AGENTS_DISCARD) finish_talk(true);
-                return true;
-            }
-            if (left || right)
-            {
-                if (q && q->yes && q->no && !(status & ACTION_REPEAT))
-                    answer_number(left ? q->yes : q->no);
-                return true;
-            }
-            if (menu && pending_req[0]) return true;
-            if (action == ACTION_AGENTS_TALK || action == ACTION_AGENTS_REMOTE_TALK)
-                return true;
-        }
-    return false;
+    if (TIME_BEFORE(current_tick, alert_at + HZ / 4) || pending_req[0])
+        return;
+    const struct hr_question *q = current_question();
+    if (!q)
+        return;
+    int number = choice == 2 ? 0 : quick_choice(q, choice == 1);
+    if (!number)
+    {
+        draw_question_overlay(list, -1);
+        enter_answer(list);
+    }
+    else if (is_t3(q->id))
+        answer_number(number);
+    else
+    {
+        question_choice = number;
+        enter_answer(list);
+    }
 }
 
 static void activate(struct gui_synclist *list)
 {
     int sel = gui_synclist_get_sel_pos(list);
-    if (!selectable(sel) || pending_req[0])
+    if (!selectable(sel) || pending_req[0] || question_resolving)
         return;
     const struct row *r = &rows[sel];
     const struct hr_question *q;
@@ -2991,23 +3764,75 @@ static void activate(struct gui_synclist *list)
         case ROW_AGENT:
             open_detail(list, &model.agents[r->index]);
             return;
+        case ROW_RETRY:
+            queue_handshake();
+            return;
+        case ROW_USAGE:
+            open_usage(list);
+            return;
+        case ROW_FILTER:
+            select_tab(list, !tab_index());
+            return;
+        case ROW_ANSWER_PENDING:
+            q = hr_model_question_for(&model, detail_pane);
+            if (q)
+                open_question(list, q);
+            return;
+        case ROW_VOICE:
+            close_actions(list);
+            start_talk(list, false);
+            talk_toggle = talk_held;
+            return;
+        case ROW_OPEN_COMPUTER:
+        {
+            if (action_req[0] || !mutating_ready())
+                return;
+            char *slot = outbox_slot();
+            if (slot)
+            {
+                take_req(action_req, sizeof action_req);
+                action_until = current_tick + FOCUS_REPLY;
+                snprintf(slot, sizeof outbox[0], "fp\t%s\t%s", action_req, detail_pane);
+                focus_want[0] = '\0';
+                close_actions(list);
+            }
+            return;
+        }
         case ROW_ACTION:
             run_action(list, r->index, false);
+            return;
+        case ROW_DISMISS:
+            dismiss_question();
             return;
         case ROW_OPTION:
         case ROW_SUBMIT:
         {
             q = current_question();
             if (!q) return;
-            bool pure_binary = q->yes && q->no && q->noptions == 2;
-            for (int i = 0; i < q->noptions; i++)
-                if (q->options[i].custom) pure_binary = false;
-            if (pure_binary) return;
             answer_number(r->kind == ROW_SUBMIT ? 0 : q->options[r->index].number);
             show_same(list);
             return;
         }
     }
+}
+
+static void reset_source_view(void)
+{
+    ui_scene_cancel(&page_scene);
+    view = VIEW_SPACES;
+    space_id[0] = space_tab[0] = detail_pane[0] = '\0';
+    question_id[0] = question_pane[0] = '\0';
+    pending_req[0] = focus_req[0] = action_req[0] = '\0';
+    pending_answer = question_resolving = question_custom = question_closing = false;
+    detail_ready = filter_loading = received_projects = modal_open = false;
+    dashboard_status_pending = false;
+    select_down = native_play_pending = false;
+    talk_req[0] = talk_note[0] = t3_talk_start[0] = '\0';
+    talk_held = talk_toggle = talk_select = false;
+    agents_shortcut_talking(false);
+    reset_focus();
+    forget_keys();
+    memset(&popped, 0, sizeof popped);
 }
 
 /* Take whatever the link has. Returns true if anything on screen changed. */
@@ -3016,44 +3841,42 @@ static bool poll_link(void)
     bool changed = false;
     bool connected = podlink_state() == PODLINK_CONNECTED;
     uint32_t generation = podlink_generation();
-    if (generation != cache_generation)
+    bool replaced = generation != cache_generation;
+    if (replaced)
     {
         cache_valid = false;
-        was_connected = false;
         cache_generation = generation;
     }
-    if (connected != was_connected)
+    if (replaced || connected != was_connected)
     {
 #ifdef HAVE_CRUMBS
         crumb(CR_AGENTS_STEP, 0x10 | connected);
 #endif
         was_connected = connected;
-        model.hello = false;
-        model.voice = 0;
+        hr_model_link_lost(&model);
+        memset(&popped, 0, sizeof popped);
         nout = 0;
         pending_req[0] = '\0';
-        focus_req[0] = '\0';
-        model.actions_target[0] = '\0';
-        model.actions_valid = false;
-        action_req[0] = '\0';
+        pending_answer = question_custom = question_closing = false;
+        focus_req[0] = action_req[0] = '\0';
         reset_focus();
         /* The computer stops recording when the link goes */
         if (talk_held || talk_req[0])
-            talk_result("Link lost", true);
-        talk_held = false;
+            talk_result(str(LANG_AGENTS_DISCONNECTED), true);
+        talk_held = talk_toggle = talk_select = false;
+        agents_background_disconnected();
         agents_shortcut_talking(false);
         talk_req[0] = '\0';
         t3_talk_start[0] = '\0';
         forget_keys();
         if (connected)
         {
-            char *slot = outbox_slot();
-            if (slot)
-                strcpy(slot, "hr\t1");
-            slot = outbox_slot();
-            if (slot) strcpy(slot, "qx\t1");
-            slot = outbox_slot();
-            if (slot) strcpy(slot, "tc\t1");
+            if (model.mode != HR_MODE_T3)
+            {
+                hr_model_reset(&model);
+                reset_source_view();
+            }
+            queue_handshake();
             if (space_id[0])
                 subscribe(space_id, space_tab);
             if (detail_pane[0])
@@ -3069,7 +3892,12 @@ static bool poll_link(void)
         }
         changed = true;
     }
-    for (int i = 0; i < 16; i++)
+    /* Leave the next frame in the transport once this UI poll has spent
+     * its parse budget. Commands and snapshots still arrive in wire order. */
+    uint32_t started = USEC_TIMER;
+    int dashboard_type = 0;
+    int limit = button_queue_empty() ? 16 : 1;
+    for (int i = 0; i < limit && (uint32_t)(USEC_TIMER - started) < 2000; i++)
     {
         struct podlink_message m;
         if (!podlink_poll(&m))
@@ -3078,6 +3906,9 @@ static bool poll_link(void)
             continue;
         int before = model.nquestions;
         bool had = question_pane[0] && current_question();
+        bool health_known = model.t3_health_known, health_ok = model.t3_ok;
+        bool workspaces_seen = model.workspaces_seen;
+        enum hr_mode mode = model.mode;
         int type = hr_model_apply(&model, (const char *)m.data, m.length);
 #ifdef HAVE_CRUMBS
         crumb(CR_AGENTS_STEP, 0x100 | (uint32_t)(type & 0xff));
@@ -3085,9 +3916,34 @@ static bool poll_link(void)
         if (!type)
             continue;
         last_message = current_tick;
+        if (type == 'H')
+            link_seen = true;
+        if (type == 'M' && mode != model.mode)
+            reset_source_view();
+        if (type == 'W' || type == 'S')
+            dashboard_type = type;
+        else
+            agents_background_update(&model, type, true);
+        if (type == 'T' && (health_known != model.t3_health_known ||
+                            health_ok != model.t3_ok))
+            changed = true;
         /* Only what alters a row, the title or a drawn view is a change */
         if (type == 'W' || type == 'S')
-            changed |= model.ws_shown_changed;
+        {
+            bool layout = type == 'W' &&
+                (model.ws_layout_changed || workspaces_seen != model.workspaces_seen);
+            if (view == VIEW_SPACES)
+            {
+                changed |= layout;
+                if (model.ws_shown_changed && !dashboard_status_pending)
+                {
+                    dashboard_status_pending = true;
+                    dashboard_refresh_at = current_tick + HZ / 4;
+                }
+            }
+            else if (view == VIEW_AGENTS || view == VIEW_QUESTION)
+                changed |= layout; /* The project name can appear in the title. */
+        }
         else if (type != 'T' && type != 'R' && type != 'V' && type != 'H')
             changed = true;
         if (type == 'Q' && model.nquestions > before && !had)
@@ -3115,6 +3971,8 @@ static bool poll_link(void)
             !take_focus_result() && !take_action_result())
             break;
     }
+    if (dashboard_type)
+        agents_background_update(&model, dashboard_type, true);
     flush_outbox();
     return changed;
 }
@@ -3125,8 +3983,8 @@ static void take_result(struct gui_synclist *list)
     if (pending_req[0] && TIME_AFTER(current_tick, pending_until))
     {
         pending_req[0] = '\0';
-        pending_answer = false;
-        splash(HZ * 2, "No reply from the computer");
+        pending_answer = question_closing = false;
+        talk_result(str(LANG_AGENTS_NO_REPLY), true);
         show_same(list);
     }
     if (!model.result_new)
@@ -3136,7 +3994,7 @@ static void take_result(struct gui_synclist *list)
         return;
     pending_req[0] = '\0';
     if (!model.result_ok)
-        splashf(HZ * 2, "%s", model.result_text);
+        talk_result(model.result_text, true);
     else if (question_closing)
     {
         leave_question(list);
@@ -3148,20 +4006,56 @@ static void take_result(struct gui_synclist *list)
         model.detail_valid = false;
         input_top = 0;
         question_custom = false;
-        if (is_t3(question_pane))
-        {
-            t3_input[0] = '\0';
-            edit_t3_input(list);
-            return;
-        }
         show(list, 0);
         return;
     }
     else if (pending_answer)
-        splashf(HZ, "%s", model.result_text);
+    {
+        question_resolving = true;
+        question_next_until = current_tick + 3 * HZ / 2;
+        talk_result(model.result_text, false);
+    }
     question_custom = question_closing = false;
     pending_answer = false;
     show_same(list);
+}
+
+static void advance_question(struct gui_synclist *list)
+{
+    if (view != VIEW_ALERT && view != VIEW_QUESTION)
+        return;
+    const struct hr_question *q = current_question();
+    if (question_next_until)
+    {
+        if (!q && !strncmp(question_id, "t3q", 3))
+        {
+            const struct hr_question *next = hr_model_question_for(&model, question_pane);
+            if (next && !strncmp(next->id, "t3q", 3))
+            {
+                hr_copy(question_id, next->id, sizeof question_id);
+                hr_popped_add(&popped, question_id);
+                question_next_until = 0;
+                question_resolving = false;
+                view = VIEW_QUESTION;
+                show(list, 0);
+                return;
+            }
+            if (TIME_BEFORE(current_tick, question_next_until))
+                return;
+        }
+        if (!TIME_BEFORE(current_tick, question_next_until))
+        {
+            leave_question(list);
+            return;
+        }
+    }
+    if (!q && !pending_req[0])
+    {
+        bool handled_elsewhere = !question_resolving && model.hello;
+        leave_question(list);
+        if (handled_elsewhere)
+            talk_result(str(LANG_AGENTS_HANDLED_COMPUTER), false);
+    }
 }
 
 /* A question result can arrive while the quick screen covers its page.
@@ -3256,6 +4150,194 @@ static void agents_usb_exit(int result)
 #endif
 }
 
+static bool voice_view(void)
+{
+    return view == VIEW_SPACES || view == VIEW_AGENTS || view == VIEW_DETAIL ||
+           view == VIEW_USAGE;
+}
+
+static void activate_select(struct gui_synclist *list)
+{
+    if (talk_toggle)
+    {
+        finish_talk(false);
+        return;
+    }
+    if (talk_held)
+        return;
+    switch (view)
+    {
+        case VIEW_SPACES:
+        {
+            int sel = gui_synclist_get_sel_pos(list);
+            if (t3_unavailable() &&
+                (sel < 0 || sel >= nrows || rows[sel].kind != ROW_USAGE))
+            {
+                queue_handshake();
+                return;
+            }
+            activate(list);
+            break;
+        }
+        case VIEW_USAGE:
+            send_key("enter");
+            break;
+        case VIEW_DETAIL:
+            if (is_t3(detail_pane) || agents_fruit_nav())
+                request_actions();
+            else
+                send_key("enter");
+            break;
+        case VIEW_ALERT:
+            alert_activate(list, agents_fruit_nav() ? alert_choice : 2);
+            break;
+        case VIEW_CONFIRM:
+            if (confirm_selected)
+                run_action(list, action_choice, true);
+            else
+            {
+                draw_question_overlay(list, -1);
+                view = VIEW_ACTIONS;
+                show(list, action_row);
+            }
+            break;
+        case VIEW_INPUT:
+            if (!talk_req[0])
+                close_input(true);
+            break;
+        default:
+            activate(list);
+            break;
+    }
+}
+
+static void select_long(struct gui_synclist *list)
+{
+    select_held = true;
+    if (select_view != view || talk_toggle)
+        return;
+    agents_shortcut_commit_select();
+    if (agents_fruit_nav() && voice_view())
+    {
+        start_talk(list, false);
+        talk_select = talk_held;
+    }
+    else if (!agents_fruit_nav() && view == VIEW_DETAIL)
+    {
+        if (is_t3(detail_pane))
+        {
+            const struct hr_question *q = hr_model_question_for(&model, detail_pane);
+            if (q)
+                open_question(list, q);
+            else
+                request_actions();
+        }
+        else
+            send_key("enter");
+    }
+}
+
+static void scroll_panel(struct gui_synclist *list, int dir, bool page)
+{
+    if (view == VIEW_DETAIL && is_t3(detail_pane))
+    {
+        bool fast = TIME_BEFORE(current_tick, detail_wheel_at + WHEEL_FAST);
+        int step = page ? t3_page : fast ? 3 * t3_step : t3_step;
+        detail_wheel_at = current_tick;
+        int scroll = MAX(0, MIN(detail_scroll_max, detail_scroll + dir * step));
+        if (scroll != detail_scroll)
+        {
+            detail_scroll = scroll;
+            draw_detail(list);
+        }
+    }
+    else if (view == VIEW_USAGE || view == VIEW_DETAIL)
+    {
+        const char *key = hr_wheel_step(&wheel, current_tick, dir, WHEEL_FAST);
+        if (key)
+            send_key(key);
+    }
+    else if (view == VIEW_ACTIONS)
+    {
+        int sel = gui_synclist_get_sel_pos(list);
+        show(list, MAX(0, MIN(sel + dir, nrows - 1)));
+    }
+    else if (view == VIEW_CONFIRM)
+    {
+        confirm_selected = !confirm_selected;
+        draw_question_overlay(list, false);
+    }
+    else if (view == VIEW_ALERT && agents_fruit_nav())
+    {
+        if (quick_choice(current_question(), false) && quick_choice(current_question(), true))
+            alert_choice = MAX(0, MIN(alert_choice + dir, 2));
+        draw_question_overlay(list, false);
+    }
+}
+
+static void horizontal_button(struct gui_synclist *list, int dir, bool held)
+{
+    switch (view)
+    {
+        case VIEW_SPACES:
+            if (dir < 0 && !held)
+                open_usage(list);
+            else if (dir > 0 && !held && t3_flat() && !agents_fruit_nav())
+                select_tab(list, !tab_index());
+            break;
+        case VIEW_USAGE:
+            if (dir > 0 && !held)
+                close_usage(list);
+            else if (dir < 0)
+                send_key("bs");
+            break;
+        case VIEW_AGENTS:
+            if (!held)
+                switch_tab(list, dir);
+            break;
+        case VIEW_DETAIL:
+            if (is_t3(detail_pane))
+            {
+                if (held)
+                {
+                    detail_scroll = dir < 0 ? 0 : detail_scroll_max;
+                    draw_detail(list);
+                }
+                else
+                    scroll_panel(list, dir, true);
+            }
+            else if (dir < 0)
+                send_key("bs");
+            else if (!held)
+                request_actions();
+            break;
+        case VIEW_ALERT:
+            if (alert_direction_ready && !held && quick_choice(current_question(), false) &&
+                quick_choice(current_question(), true))
+                alert_activate(list, dir < 0 ? 0 : 1);
+            alert_direction_ready = false;
+            break;
+        case VIEW_CONFIRM:
+            if (!held)
+            {
+                confirm_selected = dir > 0;
+                draw_question_overlay(list, false);
+            }
+            break;
+        case VIEW_INPUT:
+            if (dir < 0 && detail_ready && !question_closing)
+                send_key("bs");
+            break;
+        default:
+            break;
+    }
+}
+
+void agents_screen_shortcut_entry(void)
+{
+    shortcut_entry = true;
+}
+
 static int agents_run(void);
 int agents_screen(void)
 {
@@ -3274,42 +4356,71 @@ static int agents_run(void)
 #ifdef HAVE_CRUMBS
     crumb(CR_AGENTS_IN, 0);
 #endif
+    bool from_shortcut = shortcut_entry;
+    shortcut_entry = false;
+    agents_foreground = true;
     if (!podlink_open_agents(background_link))
     {
-        splash(HZ * 3, "Unplug USB, then open Agents");
+        agents_foreground = false;
+        splash(HZ * 3, str(LANG_AGENTS_UNPLUG_USB));
         return AGENTS_EXIT_OTHER;
     }
-    bool resume = cache_valid && cache_generation == podlink_generation() &&
+    bool preloaded = cache_valid && !agents_visited && model.hello &&
+                     model.mode == HR_MODE_T3 &&
+                     podlink_state() == PODLINK_CONNECTED;
+    link_seen = cache_valid && model.hello;
+    bool resume = cache_valid && agents_visited && model.mode == HR_MODE_T3 &&
+                  cache_generation == podlink_generation() &&
                   podlink_state() == PODLINK_CONNECTED;
+    struct agents_background_target target;
+    bool deep_link = from_shortcut && agents_background_take_target(&target);
+    agents_background_enter();
 #ifdef HAVE_CRUMBS
     crumb(CR_AGENTS_STEP, 1 | (uint32_t)resume << 8);
 #endif
     if (!resume)
     {
-    hr_model_reset(&model);
-    view = VIEW_SPACES;
-    space_id[0] = space_tab[0] = detail_pane[0] = '\0';
-    question_id[0] = '\0';
-    question_choice = 0;
-    question_custom = question_closing = false;
-    question_pane[0] = pending_req[0] = focus_req[0] = action_req[0] = '\0';
-    pending_answer = was_connected = detail_ready = false;
-    detail_shown_age = -1;
-    task_text[0] = '\0';
-    reset_focus();
-    talk_held = talk_shown = talk_discarded = false;
-    agents_shortcut_talking(false);
-    talk_req[0] = talk_note[0] = t3_talk_start[0] = '\0';
-    forget_keys();
-    nout = 0;
-    last_message = current_tick;
-    usage_serial = model.usage.serial;
-    usage_scroll = detail_scroll = detail_scroll_max = 0;
-    memset(&detail_layout, 0, sizeof detail_layout);
-    detail_body_avail = 0;
-    detail_page_lines = 1;
+        if (!preloaded)
+            hr_model_reset(&model);
+        view = VIEW_SPACES;
+        space_id[0] = space_tab[0] = detail_pane[0] = '\0';
+        question_id[0] = '\0';
+        question_choice = 0;
+        question_custom = question_closing = false;
+        question_pane[0] = pending_req[0] = focus_req[0] = action_req[0] = '\0';
+        pending_answer = question_resolving = detail_ready = false;
+        question_next_until = 0;
+        was_connected = preloaded && agents_background_handshake_complete();
+        detail_shown_age = -1;
+        task_text[0] = '\0';
+        reset_focus();
+        talk_held = talk_shown = talk_discarded = false;
+        agents_shortcut_talking(false);
+        talk_req[0] = talk_note[0] = t3_talk_start[0] = '\0';
+        forget_keys();
+        nout = 0;
+        if (!preloaded)
+            last_message = current_tick;
+        usage_serial = model.usage.serial;
+        detail_scroll = detail_scroll_max = 0;
+        memset(&detail_layout, 0, sizeof detail_layout);
+        detail_body_avail = 0;
     }
     cache_generation = podlink_generation();
+    if (was_connected)
+    {
+        queue_handshake();
+        if (space_id[0])
+            subscribe(space_id, space_tab);
+        if (detail_pane[0])
+            subscribe_detail(detail_pane);
+        if (view == VIEW_USAGE)
+            ask_usage();
+        flush_outbox();
+    }
+    agents_visited = true;
+    received_projects = model.nws > 0;
+    select_held = select_down = false;
 
     FOR_NB_SCREENS(i)
         viewportmanager_theme_enable(i, true, NULL);
@@ -3319,6 +4430,15 @@ static int agents_run(void)
     update_volume_mode();
 #endif
     push_current_activity(ACTIVITY_AGENTS);
+    int glyphs = global_settings.glyphs_to_cache;
+    int body_font = ui_theme_current_font_load(UI_FONT_BODY, glyphs);
+    int title_font = ui_theme_current_font_load(UI_FONT_TITLE, glyphs);
+    int list_font = ui_theme_current_font_load(UI_FONT_LIST, glyphs);
+    int small_font = ui_theme_current_font_load(UI_FONT_PANE_TEXT, glyphs);
+    agents_body_font = body_font >= 0 ? body_font : FONT_UI;
+    agents_title_font = title_font >= 0 ? title_font : FONT_UI;
+    agents_list_font = list_font >= 0 ? list_font : FONT_UI;
+    agents_small_font = small_font >= 0 ? small_font : FONT_UI;
     /* Play is held to talk here, and held long enough it would power off */
     bool poweroff = button_get_sw_poweroff_state();
     button_set_sw_poweroff_state(false);
@@ -3333,17 +4453,46 @@ static int agents_run(void)
         gui_synclist_set_top_item(&list, cache_top);
         if (view == VIEW_USAGE) draw_usage(&list);
         else if (view == VIEW_DETAIL) draw_detail(&list);
-        else if (view == VIEW_ALERT || view == VIEW_INPUT ||
-                 view == VIEW_CONFIRM) draw_question_overlay();
         else show_same(&list);
     }
     else
-        show(&list, 0);
+        show(&list, -1);
+    if (deep_link)
+    {
+        if (target.question[0])
+        {
+            for (int i = 0; i < model.nquestions; i++)
+                if (!strcmp(target.question, model.questions[i].id))
+                {
+                    if (view == VIEW_ALERT || view == VIEW_QUESTION || view == VIEW_INPUT)
+                        leave_question(&list);
+                    open_question(&list, &model.questions[i]);
+                    break;
+                }
+        }
+        else if (target.project[0] && target.thread[0])
+        {
+            if (view == VIEW_ALERT || view == VIEW_QUESTION || view == VIEW_INPUT)
+                leave_question(&list);
+            if (view == VIEW_USAGE)
+                close_usage(&list);
+            if (!t3_flat())
+                enter_space(&list, target.project);
+            struct hr_agent a = {0};
+            hr_copy(a.pane, target.thread, sizeof a.pane);
+            hr_copy(a.name, target.thread_title, sizeof a.name);
+            a.status = target.status;
+            open_detail(&list, &a);
+            ui_scene_cancel(&page_scene);
+        }
+    }
 
     long frame_at = current_tick;
+    long wheel_idle_at = frame_at;
+    struct ui_motion panel_scroll = {0};
     long redraw_at = current_tick + HZ;
     const char *shown_trouble = NULL;
-    bool done = false;
+    bool done = false, left_held = false, right_held = false;
     while (!done)
     {
         enum agents_nav_screen nav = agents_nav_pending();
@@ -3355,17 +4504,26 @@ static int agents_run(void)
             break;
         }
         bool changed = poll_link();
+        bool wheel_busy = TIME_BEFORE(current_tick, wheel_idle_at);
+        if (!wheel_busy)
+            ui_motion_end(&panel_scroll);
+        if (dashboard_status_pending && view == VIEW_SPACES &&
+            (changed || !wheel_busy || TIME_AFTER(current_tick, dashboard_refresh_at)))
+        {
+            dashboard_status_pending = false;
+            changed = true;
+        }
         pump_keys();
         take_result(&list);
-        if (view == VIEW_QUESTION || view == VIEW_ALERT)
+        advance_question(&list);
+        bool first_projects = !received_projects && model.nws;
+        received_projects |= first_projects;
+        subscribe_threads(&list);
+        if (threads_view() && filter_loading && model.agents_valid &&
+            !strcmp(model.agents_ws, space_id))
         {
-            const struct hr_question *q = current_question();
-            /* Answered, or answered on the computer */
-            if (!q && !pending_req[0])
-                leave_question(&list);
-            /* A box ticked gives the question a new id, already in view */
-            else if (q)
-                hr_popped_add(&popped, q->id);
+            filter_loading = false;
+            show(&list, -1);
         }
         if (view == VIEW_QUESTION && question_choice && detail_ready && !focus_req[0])
         {
@@ -3375,9 +4533,7 @@ static int agents_run(void)
         if (view == VIEW_INPUT)
         {
             const struct hr_question *replacement = hr_model_question_for(&model, question_pane);
-            bool stale = is_t3(question_pane) ?
-                         !pending_req[0] && !current_question() :
-                         replacement && strcmp(replacement->id, question_id);
+            bool stale = replacement && strcmp(replacement->id, question_id);
             if (stale ||
                 podlink_state() != PODLINK_CONNECTED)
             {
@@ -3392,11 +4548,15 @@ static int agents_run(void)
             {
                 forget_keys();
                 view = VIEW_ACTIONS;
+                modal_open = true;
                 show(&list, 0);
             }
             else if (!model.actions_valid &&
                      TIME_AFTER(current_tick, actions_until))
+            {
                 model.actions_target[0] = '\0';
+                talk_result(str(LANG_AGENTS_ACTIONS_UNAVAILABLE), true);
+            }
         }
         else if ((view == VIEW_ACTIONS || view == VIEW_CONFIRM) &&
                  !model.actions_valid)
@@ -3405,7 +4565,7 @@ static int agents_run(void)
         {
             action_req[0] = '\0';
             talk_discarded = false;
-            talk_result("No reply from the computer", true);
+            talk_result(str(LANG_AGENTS_NO_REPLY), true);
         }
         signal_usage_view(view == VIEW_USAGE ? 1 : view == VIEW_DETAIL ? 2 : 0, false);
         /* Status rows count seconds, so they redraw once a second */
@@ -3422,6 +4582,11 @@ static int agents_run(void)
                 redraw_at = current_tick + HZ;
                 draw_usage(&list);
             }
+        }
+        else if (first_projects && view == VIEW_SPACES)
+        {
+            shown_trouble = t;
+            show(&list, -1);
         }
         else if (changed || t != shown_trouble ||
                  (t && TIME_AFTER(current_tick, redraw_at)) ||
@@ -3445,26 +4610,31 @@ static int agents_run(void)
             frame_at = current_tick + ANIM_TICKS - 1;
             if (is_backlight_on(true) && view == VIEW_DETAIL)
                 tick_task(&list);
-            else if (is_backlight_on(true) && animating(&list))
+            else if (!wheel_busy && is_backlight_on(true) && animating(&list))
                 gui_synclist_draw_status(&list);
         }
 
         /* A release the keymap did not see still ends the hold. A failure
          * stays in view while Play is held, and for a moment after. */
         bool play_down = agents_play_down();
-        if ((talk_held || native_play_pending) && !play_down)
+        if ((native_play_pending || (talk_held && !talk_select && !talk_toggle)) &&
+            !play_down)
             finish_native_play();
-        if (talk_failed && play_down && TIME_BEFORE(current_tick, talk_until))
-            talk_until = current_tick + 3 * HZ;
+        if (select_down && !select_held && !select_remote &&
+            (button_status() & BUTTON_SELECT) &&
+            TIME_AFTER(current_tick, select_at + 3 * HZ / 10 - 1))
+            select_long(&list);
+        if (talk_held && talk_select && !select_remote && !(button_status() & BUTTON_SELECT))
+            finish_talk(false);
         if (talk_req[0] && TIME_AFTER(current_tick, talk_until))
         {
             talk_req[0] = '\0';
-            talk_result("No reply from the computer", true);
+            talk_result(str(LANG_AGENTS_NO_REPLY), true);
         }
         if (focus_req[0] && TIME_AFTER(current_tick, focus_until))
         {
             focus_req[0] = '\0';
-            talk_result("No reply from the computer", true);
+            talk_result(str(LANG_AGENTS_NO_REPLY), true);
             if (focus_for_detail)
                 key_runs.nruns = 0;
         }
@@ -3495,76 +4665,40 @@ static int agents_run(void)
                 ui_scene_update(&page_scene, dirty);
         }
         int timeout = ui_scene_timeout(&page_scene, ANIM_TICKS);
-        if (view == VIEW_USAGE || view == VIEW_DETAIL ||
-            view == VIEW_ALERT || view == VIEW_INPUT || view == VIEW_CONFIRM ||
-            question_binary_page())
+        if (view == VIEW_USAGE || view == VIEW_DETAIL || view == VIEW_ALERT ||
+            view == VIEW_INPUT || view == VIEW_ACTIONS || view == VIEW_CONFIRM)
         {
             action = get_action(CONTEXT_AGENTS, timeout);
+            int dir = action == ACTION_STD_PREV || action == ACTION_STD_PREVREPEAT ? -1 :
+                      action == ACTION_STD_NEXT || action == ACTION_STD_NEXTREPEAT ? 1 : 0;
+            if (dir)
+            {
+                bool page = false;
 #ifdef IPOD_ACCESSORY_PROTOCOL
-            if (action == ACTION_STD_PREV || action == ACTION_STD_NEXT)
-            {
-                /* A remote volume step pages here, unlike a wheel step */
-                int raw_button;
-                get_action_statuscode(&raw_button);
-                if (raw_button & (BUTTON_RC_VOL_UP | BUTTON_RC_VOL_DOWN))
-                    action = action == ACTION_STD_PREV ?
-                             ACTION_LISTTREE_PGUP : ACTION_LISTTREE_PGDOWN;
-            }
+                int raw;
+                get_action_statuscode(&raw);
+                page = !agents_fruit_nav() &&
+                       (raw & (BUTTON_RC_VOL_UP | BUTTON_RC_VOL_DOWN));
 #endif
-            int dir = 0;
-            if (view == VIEW_ALERT || view == VIEW_INPUT ||
-                view == VIEW_CONFIRM ||
-                question_binary_page())
-                ;
-            else if (action == ACTION_STD_PREV ||
-                     action == ACTION_STD_PREVREPEAT)
-                dir = -1;
-            else if (action == ACTION_STD_NEXT ||
-                     action == ACTION_STD_NEXTREPEAT)
-                dir = 1;
-            if (action == ACTION_LISTTREE_PGUP ||
-                action == ACTION_LISTTREE_PGDOWN)
-            {
+                if (view == VIEW_DETAIL)
                 {
-                    int direction = action == ACTION_LISTTREE_PGUP ? -1 : 1;
-                    if (view == VIEW_USAGE)
-                    {
-                        int height = list.parent[SCREEN_MAIN]->height;
-                        int maximum = MAX(0, HR_USAGE_SVCS * USE_BLOCK +
-                                             USE_LINE + 3 - height);
-                        usage_scroll = MAX(0, MIN(maximum,
-                                          usage_scroll + direction * height));
-                        draw_usage(&list);
-                    }
-                    else if (view == VIEW_DETAIL)
-                    {
-                        detail_scroll = MAX(0, MIN(detail_scroll_max,
-                            detail_scroll + direction * detail_page_lines));
-                        draw_detail(&list);
-                    }
+                    if (panel_scroll.lease || panel_scroll.trace)
+                        ui_motion_renew(&panel_scroll);
+                    else
+                        panel_scroll = ui_motion_begin("agents-panel-scroll");
+                    wheel_idle_at = current_tick + HZ / 10;
                 }
-                action = ACTION_NONE;
-            }
-            if (dir && view == VIEW_DETAIL && is_t3(detail_pane))
-            {
-                detail_scroll = MAX(0, MIN(detail_scroll_max,
-                                           detail_scroll + dir));
-                draw_detail(&list);
-            }
-            else if (dir)
-            {
-                const char *key = hr_wheel_step(&wheel, current_tick, dir,
-                                                WHEEL_FAST);
-                if (key)
-                    send_key(key);
+                scroll_panel(&list, dir, page);
+                continue;
             }
         }
         else if (list_do_action(CONTEXT_AGENTS, timeout, &list, &action))
         {
+            if (action == ACTION_STD_PREV || action == ACTION_STD_NEXT)
+                wheel_idle_at = current_tick + HZ / 10;
             int sel = gui_synclist_get_sel_pos(&list);
             int lines = gui_synclist_get_nb_lines(&list, SCREEN_MAIN);
-            if (sel != before && view != VIEW_QUESTION)
-                want_focus(&list);
+
             if (view == VIEW_QUESTION && sel > before &&
                 before >= before_top + lines)
             {
@@ -3601,18 +4735,17 @@ static int agents_run(void)
                 if (i >= 0 && i < nrows)
                 {
                     gui_synclist_select_item(&list, i);
-                    if (sel >= 0 && sel < nrows &&
-                        rows[sel].kind == ROW_T3_HEADER)
-                        want_focus(&list);
                     gui_synclist_draw(&list);
                 }
             }
+            if (gui_synclist_get_sel_pos(&list) != before && view != VIEW_QUESTION)
+                want_focus(&list);
             continue;
         }
-        /* Before question_action: alert and input pages consume every action. */
         if (action == ACTION_STD_QUICKSCREEN || action == ACTION_WPS_QUICKSCREEN)
         {
-            if (agents_quickscreen(&list, action) == QUICKSCREEN_IN_USB)
+            if (view != VIEW_CONFIRM &&
+                agents_quickscreen(&list, action) == QUICKSCREEN_IN_USB)
             {
                 ret = AGENTS_EXIT_OTHER;
                 done = true;
@@ -3622,7 +4755,10 @@ static int agents_run(void)
         if (agents_menu_exit(action))
         {
             native_play_pending = false;
+            bool recording = talk_held;
             finish_talk(true);
+            if (recording)
+                continue;
             if (view == VIEW_SPACES)
             {
                 ret = AGENTS_EXIT_MENU;
@@ -3636,108 +4772,101 @@ static int agents_run(void)
                 close_detail(&list);
             else if (view == VIEW_CONFIRM)
             {
+                draw_question_overlay(&list, -1);
                 view = VIEW_ACTIONS;
-                show(&list, action_choice);
+                show(&list, action_row);
             }
             else if (view == VIEW_ACTIONS)
                 close_actions(&list);
             else if (view == VIEW_INPUT)
                 close_input(false);
             else
-                dismiss_question(&list);
+            {
+                if (view == VIEW_ALERT)
+                    draw_question_overlay(&list, -1);
+                leave_question(&list);
+            }
             continue;
         }
-        if (question_action(&list, action)) continue;
         switch (action)
         {
-            case ACTION_STD_OK:
-            {
-                /* The list keymap gives SELECT and RIGHT the same action;
-                 * RIGHT sends it on the press only, so a held RIGHT goes
-                 * one view or tab */
-                int button;
-                get_action_statuscode(&button);
-                int right_mask = BUTTON_RIGHT;
-#ifdef IPOD_ACCESSORY_PROTOCOL
-                right_mask |= BUTTON_RC_RIGHT;
-#endif
-                bool right = button & right_mask;
-                if (view == VIEW_USAGE)
-                {
-                    if (right)
-                        close_usage(&list);
-                    else
-                        send_key("enter");
-                }
-                else if (view == VIEW_DETAIL)
-                {
-                    if (right != is_t3(detail_pane))
-                        request_actions();
-                    else if (!right)
-                        send_key("enter");
-                }
-                else if (view == VIEW_CONFIRM && !right)
-                    run_action(&list, action_choice, true);
-                else if (view == VIEW_SPACES && right)
-                    open_usage(&list);
-                else if (view == VIEW_AGENTS && right)
-                    switch_tab(&list, 1);
-                else if (!right)
-                    activate(&list);
+            case ACTION_AGENTS_SELECT_DOWN:
+                select_down = true;
+                select_held = false;
+                select_remote = (get_action_statuscode(NULL) & ACTION_REMOTE) != 0;
+                select_at = get_action_tick();
+                select_view = view;
                 break;
-            }
-            case ACTION_STD_CANCEL:
-            case ACTION_STD_MENU:
-            {
-                /* Physical MENU was handled above. LEFT goes to usage, the tab
-                 * before or Backspace; its repeats only repeat Backspace. */
-                int button;
-                int status = get_action_statuscode(&button);
-                int left_mask = BUTTON_LEFT;
-#ifdef IPOD_ACCESSORY_PROTOCOL
-                left_mask |= BUTTON_RC_LEFT;
-#endif
-                bool left = action == ACTION_STD_CANCEL &&
-                            (button & left_mask);
-                if (view == VIEW_USAGE || view == VIEW_DETAIL)
+            case ACTION_AGENTS_SELECT_UP:
+                if (talk_select)
+                    finish_talk(false);
+                if (select_down && select_view == view)
                 {
-                    if (left)
-                        send_key("bs");
-                    else if (view == VIEW_USAGE)
-                        close_usage(&list);
-                    else
-                        close_detail(&list);
-                    break;
+                    if (talk_toggle || (!select_held &&
+                        (unsigned long)(get_action_tick() - select_at) < 3 * HZ / 10))
+                        activate_select(&list);
+                    else if (!select_held)
+                    {
+                        select_long(&list);
+                        if (talk_select)
+                            finish_talk(false);
+                    }
                 }
-                if (left && (status & ACTION_REPEAT))
-                    break;
-                if (view == VIEW_SPACES)
-                {
-                    if (left)
-                        open_usage(&list);
-                    else
-                        done = true;
-                }
-                else if (view == VIEW_AGENTS)
-                {
-                    if (left)
-                        switch_tab(&list, -1);
-                    else
-                        back_from_tab(&list);
-                }
-                else if (view == VIEW_CONFIRM || view == VIEW_ACTIONS)
-                    break;
-                else if (!left)
-                    leave_question(&list);
+                else if (!select_down && !select_held && voice_view())
+                    activate_select(&list); /* A lost down edge cannot answer a prompt. */
+                select_down = select_held = false;
                 break;
-            }
+            case ACTION_AGENTS_SELECT_REPEAT:
+                if (!select_down)
+                    select_held = true;
+                else if (!select_held &&
+                    (select_remote ||
+                     TIME_AFTER(get_action_tick(), select_at + 3 * HZ / 10 - 1)))
+                    select_long(&list);
+                break;
+            case ACTION_STD_OK: /* USB remote SELECT is host-classified. */
+                activate_select(&list);
+                break;
+            case ACTION_AGENTS_LEFT_DOWN:
+            case ACTION_AGENTS_RIGHT_DOWN:
+                if (action == ACTION_AGENTS_LEFT_DOWN)
+                    left_held = false;
+                else
+                    right_held = false;
+                alert_direction_ready = view == VIEW_ALERT &&
+                    TIME_AFTER(current_tick, alert_at + HZ / 4 - 1);
+                break;
+            case ACTION_AGENTS_LEFT_REPEAT:
+                left_held = true;
+                horizontal_button(&list, -1, true);
+                break;
+            case ACTION_AGENTS_RIGHT_REPEAT:
+                right_held = true;
+                horizontal_button(&list, 1, true);
+                break;
+            case ACTION_AGENTS_LEFT:
+                if (!left_held)
+                    horizontal_button(&list, -1, false);
+                left_held = false;
+                break;
+            case ACTION_AGENTS_RIGHT:
+                if (!right_held)
+                    horizontal_button(&list, 1, false);
+                right_held = false;
+                break;
             case ACTION_AGENTS_TALK:
                 native_play_pending = true;
-                native_play_at = current_tick;
-                start_talk(&list, false);
+                native_play_at = get_action_tick();
+                if (voice_view() || view == VIEW_INPUT)
+                {
+                    start_talk(&list, false);
+                    if (talk_held)
+                        agents_shortcut_talking(true);
+                }
                 break;
             case ACTION_AGENTS_REMOTE_TALK:
-                start_talk(&list, true);
+                if (voice_view() || view == VIEW_INPUT)
+                    start_talk(&list, true);
                 break;
             case ACTION_AGENTS_DISCARD:
                 finish_talk(true);
@@ -3752,7 +4881,8 @@ static int agents_run(void)
             case ACTION_AGENTS_REMOTE_SWITCH:
                 native_play_pending = false;
                 finish_talk(true);
-                ret = AGENTS_SWITCH_REMOTE_WPS;
+                ret = view == VIEW_USAGE || (!t3_mode() && !agents_fruit_nav()) ?
+                      AGENTS_SWITCH_REMOTE_WPS : AGENTS_SWITCH_WPS;
                 done = true;
                 break;
             case ACTION_AGENTS_SWITCH:
@@ -3764,20 +4894,11 @@ static int agents_run(void)
             case ACTION_AGENTS_TALK_END:
                 finish_native_play();
                 break;
-            case ACTION_STD_CONTEXT:
-                /* SELECT held is still one Enter in usage and detail: the
-                 * first repeat sends it, the rest and the release nothing */
-                if ((view == VIEW_USAGE || view == VIEW_DETAIL) &&
-                    !(get_action_statuscode(NULL) & ACTION_REPEAT))
-                    send_key("enter");
-                break;
-            case ACTION_AGENTS_LEFT_REPEAT:
-                if (view == VIEW_USAGE || view == VIEW_DETAIL)
-                    send_key("bs");
-                break;
             case ACTION_NONE:
                 break;
             default:
+                if (cider_wps_action(action))
+                    break;
                 if (default_event_handler(action) == SYS_USB_CONNECTED)
                 {
                     ret = AGENTS_EXIT_OTHER;
@@ -3787,10 +4908,11 @@ static int agents_run(void)
         }
     }
 
+    ui_motion_end(&panel_scroll);
     ui_scene_cancel(&page_scene);
     /* A hold ends with the screen */
     signal_usage_view(false, true);
-    finish_talk(false);
+    finish_talk(true);
     flush_outbox();
     /* The resident service owns the connection; exit keeps the cached view. */
     long deadline = current_tick + 2 * HZ;
@@ -3814,12 +4936,19 @@ static int agents_run(void)
     crumb(CR_AGENTS_STEP, 0xf0);
 #endif
     podlink_close();
+    agents_foreground = false;
     /* Play still held would power off at once: wait for its release */
-    while (ret != AGENTS_SWITCH_WPS && ret != AGENTS_SWITCH_REMOTE_WPS &&
-           agents_play_down())
+    while (ret != AGENTS_SWITCH_WPS &&
+           ret != AGENTS_SWITCH_REMOTE_WPS && agents_play_down())
         sleep(HZ / 20);
     button_set_sw_poweroff_state(poweroff);
     pop_current_activity();
+    font_unload(body_font);
+    font_unload(title_font);
+    font_unload(list_font);
+    font_unload(small_font);
+    agents_body_font = agents_title_font = FONT_UI;
+    agents_list_font = agents_small_font = FONT_UI;
 #ifdef IPOD_ACCESSORY_PROTOCOL
     iap_agents_volume_enable(false);
     volume_paging = false;

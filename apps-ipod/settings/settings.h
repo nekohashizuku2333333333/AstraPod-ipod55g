@@ -151,6 +151,14 @@ enum {
     FOLDER_ADVANCE_RANDOM_START,
 };
 
+/* Values also used on the accessory wire. */
+enum {
+    SHUFFLE_OFF = 0,
+    SHUFFLE_SONGS,
+    SHUFFLE_ALBUMS,
+    NUM_SHUFFLE_MODES
+};
+
 /* repeat mode options */
 enum
 {
@@ -531,13 +539,19 @@ struct user_settings
 
 
     int  pause_rewind; /* time in s to rewind when pausing */
+#if defined(IPOD_6G) && CONFIG_CPU == S5L8702
+    bool piezo_fallback;
+#endif
     int  unplug_mode; /* pause on headphone unplug */
     bool unplug_autoresume; /* disable auto-resume if no phones */
 
     const struct settings_list *qs_items[QUICKSCREEN_ITEM_COUNT];
 
     bool sync_time_from_computer;
+    bool follow_computer_zone;
     int timeformat;    /* time format: 0=24 hour clock, 1=12 hour clock */
+    bool time_in_title; /* the time in place of a screen's title, on a
+                           status bar with no clock of its own */
 
     int disk_spindown; /* time until disk spindown, in seconds (0=off) */
     int buffer_margin; /* audio buffer watermark margin, in seconds */
@@ -559,7 +573,6 @@ struct user_settings
     bool car_adapter_mode; /* 0=off 1=on */
     int car_adapter_mode_delay; /* delay before resume,  in seconds*/
     int start_in_screen;
-    int wps_select_action; /* a hotkey action, as item 0 -- see HK_CTX_SET */
     int ff_rewind_min_step; /* FF/Rewind minimum step size */
     int ff_rewind_accel; /* FF/Rewind acceleration (in seconds per doubling) */
 
@@ -803,6 +816,14 @@ struct user_settings
      * whose signature is stored beside it. See browser_db.h. */
     int  music_menu_hidden;
     int  music_menu_sig;
+    /* Fruit Company's main menu and Music menu rows that are on: one bit per
+     * row of each, in the order Settings > Main Menu and Music Menu list
+     * them (screens/fruit_menu.c). */
+    int  fruit_main_menu;
+    bool fruit_home_itunes_u;
+    int  fruit_music_menu;
+    int  contacts_sort; /* Extras > Contacts by 0 first or 1 last name */
+    int  voice_memo_quality; /* Voice Memos at 0 Low or 1 High */
     /* Rows hidden from each kind of context menu: a bit per row of the kind's
      * list in screens/context_menu.c, saved by the rows' names. */
 #define CONTEXT_MENU_KINDS 8
@@ -821,6 +842,18 @@ struct user_settings
     /* FLAT_SORT_*: how Documents and Images order their files */
     int  sort_documents;
     int  sort_images;
+    int photo_duration;
+    int photo_transition;
+    bool photo_repeat;
+    int photo_music;
+    bool photo_shuffle;
+    int media_tv_out;
+    int media_tv_signal;
+    int video_tv_screen;
+    int video_picture_mode;
+    bool video_alt_audio;
+    bool video_captions;
+    bool video_subtitles;
     /* Per-context overrides of the line above: three bits for each
      * DB_ALBUM_CTX_*, holding DB_SORT_ALBUMS_* + 1, or 0 for "follow
      * database_sort_albums_by". A context is the level an album list hangs
@@ -880,7 +913,7 @@ struct user_settings
     int  next_folder; /* move to next folder */
     int  recursive_dir_insert; /* should directories be inserted recursively */
     bool fade_on_stop; /* fade on pause/unpause/stop */
-    bool playlist_shuffle;
+    bool playlist_shuffle; /* legacy plugin view of shuffle_mode */
     bool warnon_erase_dynplaylist; /* warn when erasing dynamic playlist */
     bool keep_current_track_on_replace_playlist;
     bool show_shuffled_adding_options; /* whether to display options for adding shuffled tracks to dynamic playlist */
@@ -1037,11 +1070,7 @@ struct user_settings
     bool show_shutdown_message; /* toggle whether display lights up and displays message
                                 when shutting down */
 
-    /* hotkey and WPS context menu assignments - several hotkey_action values
-       (see context_menu.h) packed into one int with the HK_CTX_* macros.
-       Item 0 is the hotkey button; for context_wps items 1..4 are the
-       configurable rows at the bottom of the WPS context menu. */
-    int context_wps;
+    /* File browser hotkey assignment (see context_menu.h). */
     int hotkey_tree;
 
     /* When resuming playback (after a stop), rewind this number of seconds */
@@ -1088,7 +1117,9 @@ struct user_settings
     int spike_caption;  /* 0 off, 1 title, 2 title and artist */
     bool spike_caption_scroll;  /* ...and whether it travels or is cropped */
     bool animations;
+    char time_zone[160];
     char native_theme[32];
+    int shuffle_mode; /* SHUFFLE_* */
 };
 
 /* global settings */

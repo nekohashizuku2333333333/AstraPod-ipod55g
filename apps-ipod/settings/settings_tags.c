@@ -71,6 +71,10 @@ struct tag_row {
  * that actually happens, or the symptom someone would search for rather than
  * the setting that fixes it. */
 static const struct tag_row tag_rows[] = {
+{ "time zone", TAG_SYSTEM, "date clock city region daylight saving" },
+#ifdef HAVE_USB_PODLINK
+{ "follow computer time zone", TAG_SYSTEM|TAG_USB, "date clock sync" },
+#endif
 
 /* --- sound ------------------------------------------------------------- */
 { "volume",              TAG_SOUND,                              NULL },
@@ -127,7 +131,7 @@ static const struct tag_row tag_rows[] = {
 { "replaygain preamp",   TAG_ADVANCED|TAG_SOUND|TAG_PLAYBACK,    "replaygain" },
 
 /* --- playback ------------------------------------------------------------ */
-{ "shuffle",             TAG_PLAYBACK,                           "random" },
+{ "shuffle",             TAG_PLAYBACK,                           "random songs albums" },
 { "repeat",              TAG_PLAYBACK,                           NULL },
 { "play selected",       TAG_PLAYBACK,                           NULL },
 { "single mode",         TAG_PLAYBACK,                           "stop after" },
@@ -150,6 +154,7 @@ static const struct tag_row tag_rows[] = {
 { "play log",            TAG_ADVANCED|TAG_PLAYBACK,              "scrobble last.fm logging" },
 { "scan min step",       TAG_ADVANCED|TAG_PLAYBACK,              "fast forward rewind seek" },
 { "seek acceleration",   TAG_ADVANCED|TAG_PLAYBACK,              "fast forward rewind" },
+{ "piezo without headphones", TAG_PLAYBACK, "speaker buzzer sound output jack" },
 { "pause on headphone unplug", TAG_PLAYBACK,                     "headphone unplug" },
 { "disable autoresume if phones not present", TAG_ADVANCED|TAG_PLAYBACK, "headphone resume" },
 { "album art",           TAG_PLAYBACK|TAG_ARTWORK|TAG_APPEARANCE, "cover art artwork" },
@@ -210,6 +215,18 @@ static const struct tag_row tag_rows[] = {
 { "sort dirs",           TAG_LIBRARY,                            "sorting directories folders" },
 { "book sort by",        TAG_ADVANCED|TAG_LIBRARY,               "sorting books ebooks order author title" },
 { "sort documents",      TAG_ADVANCED|TAG_LIBRARY,               "sorting documents books order date newest" },
+{ "photo duration", TAG_LIBRARY, "photos slideshow duration interval" },
+{ "photo transition", TAG_LIBRARY, "photos slideshow transition fade slide" },
+{ "photo repeat", TAG_LIBRARY, "photos slideshow repeat loop" },
+{ "photo music", TAG_LIBRARY, "photo music" },
+{ "photo shuffle", TAG_LIBRARY, "photo shuffle" },
+{ "media tv out", TAG_LIBRARY, "media tv out" },
+{ "media tv signal", TAG_LIBRARY, "media tv signal" },
+{ "video tv screen", TAG_LIBRARY, "video tv screen" },
+{ "picture scaling", TAG_LIBRARY, "video fit fill stretch scaling aspect" },
+{ "video alternate audio", TAG_LIBRARY, "video alternate audio" },
+{ "video captions", TAG_LIBRARY, "video captions" },
+{ "video subtitles", TAG_LIBRARY, "video subtitles" },
 { "sort images",         TAG_ADVANCED|TAG_LIBRARY,               "sorting images pictures order date newest" },
 { "sort files",          TAG_LIBRARY,                            "sorting" },
 { "sort interpret number", TAG_LIBRARY,                          "sorting numbers" },
@@ -231,7 +248,8 @@ static const struct tag_row tag_rows[] = {
 { "database sort artists by",  TAG_LIBRARY,                      "sorting artists most played" },
 { "audiobook sort books by", TAG_ADVANCED|TAG_LIBRARY,           "sorting audiobooks books order author title" },
 { "podcast sort shows by",  TAG_ADVANCED|TAG_LIBRARY,            "sorting podcasts shows newest episode latest" },
-{ "sort ignoring articles",    TAG_LIBRARY,                      "sorting ignore the a an artists albums" },
+{ "fruit home itunes u", TAG_LIBRARY|TAG_APPEARANCE, "fruit main menu course" },
+{ "sort ignoring articles",    TAG_LIBRARY,                      "sorting ignore the a an artists albums songs" },
 { "album show year",           TAG_LIBRARY,                      "albums release date" },
 { "show all tracks row",       TAG_LIBRARY,                      "extra rows hide all tracks list top" },
 { "show random row",           TAG_LIBRARY,                      "extra rows hide random list top" },
@@ -297,6 +315,7 @@ static const struct tag_row tag_rows[] = {
 { "album covers filter 3",        TAG_ADVANCED|TAG_APPEARANCE|TAG_ARTWORK, "carousel artwork filter image" },
 
 /* --- the theme ----------------------------------------------------------- */
+{ "native theme",        TAG_APPEARANCE,                        "scrim classic fruit company ultra custom" },
 { "wps",                 TAG_APPEARANCE,                         "theme while playing skin" },
 { "sbs",                 TAG_APPEARANCE,                         "theme base skin statusbar" },
 { "font",                TAG_APPEARANCE,                         "theme typeface" },
@@ -429,11 +448,13 @@ static const struct tag_row tag_rows[] = {
 { "settings mode",       TAG_SYSTEM,                             "basic advanced" },
 { "sync time from computer", TAG_SYSTEM|TAG_USB,                  "clock date rtc podlink herdremote sync" },
 { "time format",         TAG_SYSTEM,                             "clock 12 24 hour" },
+{ "time in title",       TAG_SYSTEM|TAG_APPEARANCE,              "clock status bar title fruit company classic" },
+{ "contacts sort",       TAG_SYSTEM,                             "contacts sort by first last name vcard fruit company" },
+{ "voice memo quality",  TAG_RECORDING,                          "voice memos recording microphone headset quality low high sample rate fruit company" },
 { "lang",                TAG_SYSTEM,                             "language" },
 { "default codepage",    TAG_ADVANCED|TAG_SYSTEM,                "codepage character set encoding" },
 { "glyphs",              TAG_ADVANCED|TAG_SYSTEM|TAG_APPEARANCE, "glyph cache font limit" },
 { "default browser",     TAG_LIBRARY|TAG_APPEARANCE,             "browser default" },
-{ "wps select action",   TAG_ADVANCED|TAG_APPEARANCE,            "select action" },
 { "shortcuts instead of quickscreen", TAG_SYSTEM|TAG_APPEARANCE, "quickscreen shortcuts" },
 { "keyclick",            TAG_ADVANCED|TAG_SYSTEM,                "keyclick click" },
 { "hardware keyclick",   TAG_ADVANCED|TAG_SYSTEM,                "keyclick click speaker" },

@@ -11470,23 +11470,6 @@
   </voice>
 </phrase>
 <phrase>
-  id: LANG_HOTKEY_WPS
-  desc: hotkey menu
-  user: core
-  <source>
-    *: none
-    hotkey: "WPS Hotkey"
-  </source>
-  <dest>
-    *: none
-    hotkey: "WPS gyorsgomb"
-  </dest>
-  <voice>
-    *: none
-    hotkey: "WPS gyorsgomb"
-  </voice>
-</phrase>
-<phrase>
   id: LANG_REMOTE_BASE_SKIN
   desc: browse for the base skin in theme settings
   user: core
@@ -16991,5 +16974,33 @@
   </dest>
   <voice>
     *: "Állapot bejelentése"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_USB_STOCK_CONNECTED
+  desc: first line of the stock USB connection screen
+  user: core
+  <source>
+    *: "Connected"
+  </source>
+  <dest>
+    *: "Csatlakoztatva"
+  </dest>
+  <voice>
+    *: "Csatlakoztatva"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_USB_STOCK_EJECT_BEFORE_DISCONNECT
+  desc: second line of the stock USB connection screen
+  user: core
+  <source>
+    *: "Eject before disconnecting."
+  </source>
+  <dest>
+    *: "Lecsatolás előtt vesse ki."
+  </dest>
+  <voice>
+    *: "Lecsatolás előtt vesse ki."
   </voice>
 </phrase>

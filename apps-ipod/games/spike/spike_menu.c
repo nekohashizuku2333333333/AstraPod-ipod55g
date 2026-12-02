@@ -13,7 +13,7 @@
 #include <stdio.h>
 #include "config.h"
 #include "lang.h"
-#include "settings/settings.h"      /* set_int, set_option */
+#include "settings/settings.h"      /* global_settings */
 #include "speech/talk.h"            /* STR, UNIT_MS */
 #include "widgets/menu.h"
 #include "widgets/list.h"
@@ -75,41 +75,41 @@ static int spk_info_screen(void)
      * cannot tell those apart. */
     if (state->bpm > 0)
     {
-        simplelist_addline("Track %d bpm", state->bpm);
-        simplelist_addline("Grid %d ms", state->beat_ms);
+        simplelist_addline(str(LANG_SPIKE_INFO_TRACK_BPM), state->bpm);
+        simplelist_addline(str(LANG_SPIKE_INFO_GRID), state->beat_ms);
     }
     else
-        simplelist_addline("No tempo lock");
+        simplelist_addline("%s", str(LANG_SPIKE_INFO_NO_LOCK));
 
     /* The downbeat's evidence rather than its verdict. Found or not found
      * is one word for a decision taken on a margin, and a margin of 11 and
      * a margin of 40 are very different things to be told. */
     spk_bar_working(&hits, &margin10);
     if (state->bar >= 0)
-        simplelist_addline("Bar %d of 4", state->bar + 1);
+        simplelist_addline(str(LANG_SPIKE_INFO_BAR), state->bar + 1);
     else
-        simplelist_addline("Bar unknown");
-    simplelist_addline("  from %d onsets, %d.%d x", hits, margin10 / 10,
+        simplelist_addline("%s", str(LANG_SPIKE_INFO_BAR_UNKNOWN));
+    simplelist_addline(str(LANG_SPIKE_INFO_ONSETS), hits, margin10 / 10,
                        margin10 % 10);
 
     if (state->waiting)
     {
-        simplelist_addline("Waiting: %d beats", state->listen_beats);
-        simplelist_addline("  confidence %d, %u windows",
+        simplelist_addline(str(LANG_SPIKE_INFO_WAITING), state->listen_beats);
+        simplelist_addline(str(LANG_SPIKE_INFO_CONFIDENCE),
                            state->listen_conf, state->listen_windows);
     }
 
-    simplelist_addline("Track time %lu.%lus", state->clock_ms / 1000,
+    simplelist_addline(str(LANG_SPIKE_INFO_TIME), state->clock_ms / 1000,
                        (state->clock_ms % 1000) / 100);
 
     if (state->presses > 0)
-        simplelist_addline("Your presses %+d ms (%d)", state->mean_ms,
+        simplelist_addline(str(LANG_SPIKE_INFO_PRESSES), state->mean_ms,
                            state->presses);
     else
-        simplelist_addline("Your presses --");
+        simplelist_addline("%s", str(LANG_SPIKE_INFO_NO_PRESSES));
 
     simplelist_addline("%d fps", state->fps);
-    simplelist_addline("Draw %d ms, flush %d ms", state->draw_ms,
+    simplelist_addline(str(LANG_SPIKE_INFO_RENDER), state->draw_ms,
                        state->flush_ms);
 
     simplelist_show_list(&info);
@@ -120,24 +120,17 @@ static int spk_info_screen(void)
 
 /** The menu **/
 
+/* Half, as heard and double, by shift -1, 0 and 1 */
+static const int tempo_names[] = {
+    LANG_SPIKE_TEMPO_HALF, LANG_SPIKE_TEMPO_HEARD, LANG_SPIKE_TEMPO_DOUBLE,
+};
+static int entry_shift;
+
+/* Select steps the tempo in place, as a setting row's choice steps */
 static int spk_tempo_setting(void)
 {
-    static const struct opt_items names[] = {
-        { STR(LANG_SPIKE_TEMPO_HALF) },
-        { STR(LANG_SPIKE_TEMPO_HEARD) },
-        { STR(LANG_SPIKE_TEMPO_DOUBLE) },
-    };
-    int shift = *state->shift + 1;
-
-    set_option(str(LANG_SPIKE_TEMPO), &shift, RB_INT, names,
-               ARRAYLEN(names), NULL);
-
-    if (shift - 1 != *state->shift)
-    {
-        *state->shift = shift - 1;
-        state->tempo_changed = true;
-    }
-
+    *state->shift = *state->shift < 1 ? *state->shift + 1 : -1;
+    state->tempo_changed = *state->shift != entry_shift;
     return 0;
 }
 
@@ -161,15 +154,31 @@ MAKE_MENU(spike_menu, ID2P(LANG_SPIKE), NULL, Icon_NOICON,
           &spk_scores_item, &spk_caption_item, &spk_scroll_item,
           &spk_tempo_item, &spk_info_item);
 
+/* The Tempo row shows its value, as a setting row does */
+static bool spk_describe(const struct menu_item_ex *item,
+                         enum list_row_kind *kind, const char **value)
+{
+    if (item != &spk_tempo_item)
+        return false;
+    *kind = LIST_ROW_TOGGLE;
+    *value = str(tempo_names[*state->shift + 1]);
+    return true;
+}
+static const struct menu_row_presenter spk_presenter = {spk_describe};
+
 bool spike_menu_show(struct spk_menu *m)
 {
     int result;
 
     state = m;
     m->tempo_changed = false;
+    entry_shift = *m->shift;
 
     push_current_activity(ACTIVITY_CONTEXTMENU);
+    const struct menu_row_presenter *previous =
+        menu_set_row_presenter(&spk_presenter);
     result = do_menu(&spike_menu, NULL, NULL, false);
+    menu_set_row_presenter(previous);
     if (get_current_activity() == ACTIVITY_CONTEXTMENU)
         pop_current_activity();
 

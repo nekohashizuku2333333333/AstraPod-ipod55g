@@ -68,6 +68,8 @@
 #include "playlist/viewer.h"
 #include "speech/talk.h"
 #include "context_menu.h"
+#include "playlist/fruit_otg.h"
+#include "ui/native_theme_runtime.h"
 #include "files/filetypes.h"
 #include "viewers/image_viewer/image_viewer_pub.h"
 #include "viewers/lyric_viewer/lyric_viewer.h"
@@ -276,7 +278,7 @@ MENUITEM_FUNCTION(spike_run_item, 0, ID2P(LANG_SPIKE_PLAY),
 
 /* Shuffle and Repeat as the Playback settings have them, at the top of
  * Now Playing's menu where they are wanted most */
-MENUITEM_SETTING(wps_shuffle_item, &global_settings.playlist_shuffle, NULL);
+MENUITEM_SETTING(wps_shuffle_item, &global_settings.shuffle_mode, NULL);
 MENUITEM_SETTING(wps_repeat_item, &global_settings.repeat_mode, NULL);
 
 /* Whether a mix could be built from what is selected. Deliberately stops
@@ -878,7 +880,7 @@ static int add_to_playlist(void* arg)
     {
         /* nothing is currently playing so begin playing what we just
            inserted; a book plays in order whatever Shuffle says */
-        if (global_settings.playlist_shuffle && !ctx_in_order)
+        if (global_settings.shuffle_mode && !ctx_in_order)
             playlist_shuffle(current_tick, -1);
         playlist_start(0, 0, 0);
         context_menu_result = ONPLAY_START_PLAY;
@@ -1547,12 +1549,16 @@ static long selected_track_idx(void)
     return selected_file.path ? tagcache_find_path(selected_file.path) : -1;
 }
 
-/* The album row of the selected track, from the RAM copy's album table */
+/* The track's album row in the RAM index. */
+static bool track_album(long index, struct tagcache_album *album)
+{
+    int row = tagcache_album_of(index);
+    return row >= 0 && tagcache_album_get(row, album);
+}
+
 static bool selected_track_album(struct tagcache_album *album)
 {
-    int row = tagcache_album_of(selected_track_idx());
-
-    return row >= 0 && tagcache_album_get(row, album);
+    return track_album(selected_track_idx(), album);
 }
 
 static int go_to_callback(int action,
@@ -2985,8 +2991,6 @@ int hotkey_run_menu(intptr_t flag, bool execute, int current_action)
 
     if (flag & HOTKEY_FLAG_TREE)
         title_id = LANG_HOTKEY_FILE_BROWSER;
-    else if (!execute)
-        title_id = LANG_HOTKEY_WPS;
     return hotkey_list(flag, execute, current_action, title_id, !execute);
 }
 
@@ -3002,22 +3006,6 @@ static int hotkey_menu_do_setting(int *setting, int flag, int title_id,
     return sel;
 }
 
-/* Select is not offered Off, so the button always does something */
-int wps_select_do_setting(void *param)
-{
-    (void)param;
-    return hotkey_menu_do_setting(&global_settings.wps_select_action,
-                                  HOTKEY_FLAG_WPS, LANG_WPS_SELECT_ACTION,
-                                  false);
-}
-
-int wps_context_menu_do_setting(void *param)
-{
-    (void)param;
-    return hotkey_menu_do_setting(&global_settings.context_wps,
-                                  HOTKEY_FLAG_WPS, LANG_HOTKEY_WPS, true);
-}
-
 int tree_context_menu_do_setting(void *param)
 {
     (void)param;
@@ -3031,9 +3019,7 @@ int tree_context_menu_do_setting(void *param)
    and storing the translated name breaks on a language change. */
 
 /* Names actions were saved under before they were renamed, so a config.cfg
-   written then keeps its assignment. The last four are wps select action's
-   choice words, found in older config.cfg files; its "files" and "lyrics"
-   match the actions' own names. */
+   written then keeps its assignment. */
 static const struct
 {
     const char *name;
@@ -3055,9 +3041,6 @@ static bool cfg_name_is(const char *st, size_t len, const char *name)
 
 bool hotkey_setting_from_cfg(int *setting, char *value)
 {
-    bool select = setting == &global_settings.wps_select_action;
-    int flag = setting == &global_settings.hotkey_tree ?
-               HOTKEY_FLAG_TREE : HOTKEY_FLAG_WPS;
     char *comma = strchr(value, ',');
     size_t length = comma ? (size_t)(comma - value) : strlen(value);
 
@@ -3067,8 +3050,7 @@ bool hotkey_setting_from_cfg(int *setting, char *value)
     for (size_t i = 0; i < ARRAYLEN(hotkey_items); i++)
     {
         const struct hotkey_assignment *item = &hotkey_items[i];
-        if ((item->flags & flag) == flag &&
-            (!select || item->action != HOTKEY_OFF) &&
+        if ((item->flags & HOTKEY_FLAG_TREE) &&
             cfg_name_is(value, length, lang_id_to_english(item->lang_id)))
         {
             *setting = HK_CTX_SET(0, item->action);
@@ -3604,10 +3586,98 @@ static void context_menu_select(char *file, int attr, int from_context)
     }
 }
 
-int context_menu_wps_hotkey(char *file, int act)
+static const char *fruit_context_label(int item, void *data,
+                                         char *buf, size_t size)
 {
-    context_menu_select(file, FILE_ATTR_AUDIO, CONTEXT_WPS);
-    return execute_hotkey(act);
+    (void)buf;
+    (void)size;
+    return str(((const int *)data)[item]);
+}
+
+static int fruit_browse_track(const struct tagcache_album *album, bool artist)
+{
+    char name[MAX_PATH];
+    int tag = artist ? tag_albumartist : tag_album;
+    long seek = artist ? album->artist_seek : album->album_seek;
+    if (!tagcache_seek_string(tag, seek, name, sizeof(name)))
+        return ONPLAY_OK;
+    bool back = action_set_menu_back(true);
+    push_current_activity(ACTIVITY_DATABASEBROWSER);
+    int result = browser_db_browse_from_context(artist ? -1 : seek,
+                                                album->artist_seek, name);
+    pop_current_activity();
+    action_set_menu_back(back);
+    if (result == GO_TO_ROOT)
+        return ONPLAY_MAINMENU;
+    if (result == GO_TO_WPS)
+        return ONPLAY_START_PLAY;
+    return ONPLAY_RELOAD_DIR;
+}
+
+static int fruit_music_context(const char *path, const char *title,
+                               bool group, bool wps)
+{
+    struct tagcache_album album;
+    char name[2];
+    bool browse = !group && path && track_album(tagcache_find_path(path), &album);
+    int rows[5];
+    int count = 0;
+
+    rows[count++] = LANG_FRUIT_OTG_ADD;
+    if (wps)
+        rows[count++] = LANG_LYRICS;
+    else if (!group)
+        rows[count++] = LANG_FRUIT_GENIUS_START;
+    if (browse && tagcache_seek_string(tag_album, album.album_seek,
+                                       name, sizeof(name)))
+        rows[count++] = LANG_FRUIT_BROWSE_ALBUM;
+    if (browse && tagcache_seek_string(tag_albumartist, album.artist_seek,
+                                       name, sizeof(name)))
+        rows[count++] = LANG_FRUIT_BROWSE_ARTIST;
+    rows[count++] = LANG_CANCEL_0;
+
+    struct simplelist_info list;
+    simplelist_info_init(&list, (char *)title, count, rows);
+    list.get_name = fruit_context_label;
+    list.action_callback = fruit_list_action;
+    list.row_height = 24;
+
+    bool back = action_set_menu_back(true);
+    push_current_activity(ACTIVITY_CONTEXTMENU);
+    bool usb = simplelist_show_list(&list);
+    pop_current_activity();
+    action_set_menu_back(back);
+    if (usb)
+        return ONPLAY_MAINMENU;
+    if (list.selection < 0)
+        return ONPLAY_OK;
+
+    switch (rows[list.selection])
+    {
+        case LANG_FRUIT_OTG_ADD:
+            if (!fruit_otg_add(path, group && !path))
+                splash(HZ, ID2P(LANG_FAILED));
+            return group ? ONPLAY_RELOAD_DIR : ONPLAY_OK;
+        case LANG_FRUIT_BROWSE_ALBUM:
+        case LANG_FRUIT_BROWSE_ARTIST:
+            if (path && track_album(tagcache_find_path(path), &album))
+                return fruit_browse_track(&album,
+                    rows[list.selection] == LANG_FRUIT_BROWSE_ARTIST);
+            break;
+        case LANG_LYRICS:
+            return ONPLAY_LYRICS;
+        case LANG_FRUIT_GENIUS_START:
+            if (fruit_genius_unavailable() == GO_TO_ROOT)
+                return ONPLAY_MAINMENU;
+            break;
+    }
+    return ONPLAY_OK;
+}
+
+int context_menu_show_fruit_track(const char *path, const char *title)
+{
+    context_menu_select((char *)path, FILE_ATTR_AUDIO, CONTEXT_TREE);
+    return fruit_music_context(path, title, false, false);
 }
 
 int context_menu_show(char* file, int attr, int from_context, bool hotkey, int customaction)
@@ -3616,7 +3686,6 @@ int context_menu_show(char* file, int attr, int from_context, bool hotkey, int c
     int menu_selection;
 
     context_menu_select(file, attr, from_context);
-    /* Now Playing's buttons run through context_menu_wps_hotkey() */
     if (hotkey)
         return execute_hotkey(global_settings.hotkey_tree & HK_CTX_MASK);
     if (customaction == ONPLAY_CUSTOMACTION_SHUFFLE_SONGS)
@@ -3626,6 +3695,37 @@ int context_menu_show(char* file, int attr, int from_context, bool hotkey, int c
             /* User did not want to erase his current playlist, so let's show again the database main menu */
             return ONPLAY_RELOAD_DIR;
         return ONPLAY_START_PLAY;
+    }
+
+    if (ui_theme_style(UI_STYLE_MENU_TREE) == UI_MENU_TREE_STOCK && file)
+    {
+        if (from_context == CONTEXT_WPS)
+            return fruit_music_context(file, str(LANG_NOW_PLAYING), false, true);
+        if (from_context == CONTEXT_TREE &&
+            (attr & FILE_ATTR_MASK) == FILE_ATTR_M3U)
+        {
+            char title[MAX_PATH];
+            const char *base = strrchr(file, '/');
+            strip_extension(title, sizeof(title), base ? base + 1 : file);
+            return fruit_music_context(file, title, true, false);
+        }
+        if (from_context == CONTEXT_ID3DB &&
+            (attr == FILE_ATTR_AUDIO ||
+             browser_db_current_scope() != BROWSER_DB_SCOPE_NONE))
+        {
+            struct browser_context *c = browser_get_context();
+            char title[MAX_PATH];
+            char path[MAX_PATH];
+            bool group = attr != FILE_ATTR_AUDIO;
+            if (group)
+                strlcpy(title, browser_db_get_title(c), sizeof(title));
+            else if (!browser_db_get_entry_name(c, c->selected_item, title,
+                                                 sizeof(title)))
+                return ONPLAY_OK;
+            if (!group && browser_db_get_filename(c, path, sizeof(path)) < 0)
+                return ONPLAY_OK;
+            return fruit_music_context(group ? NULL : path, title, group, false);
+        }
     }
 
     push_current_activity(ACTIVITY_CONTEXTMENU);

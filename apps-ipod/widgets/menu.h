@@ -34,10 +34,15 @@ enum menu_item_type {
 
 struct menu_item_ex;
 
-/* Cfg entry and submenu provided by a function outside do_menu(). */
+/* Cfg entry and submenu provided by a function outside do_menu(). A row
+ * with `value` is one Select changes in place, as a setting row of a few
+ * values is: `value` gives the words its row shows and sets *voice to their
+ * talk id, or -1 to have them read as text; NULL from it leaves an ordinary
+ * row, whose function opens a picker. `param` is the row's, or NULL. */
 struct menu_function_settings {
     const void *variable;
     const struct menu_item_ex *(*child_menu)(void);
+    const char *(*value)(void *param, int *voice);
 };
 
 struct menu_func_param {
@@ -127,6 +132,10 @@ typedef int (*menu_callback_type)(int action,
 struct settings_list;
 bool menu_explain_setting(const struct settings_list *setting);
 int menu_item_event(int action, const struct menu_item_ex *item);
+int menu_item_glyph(const struct menu_item_ex *item, int index);
+/* Whether `list` is a menu shown as a page, not a sheet or a plugin's: every
+ * row has the icon column, and a row with no glyph leaves it blank. */
+bool menu_page_list(const struct gui_synclist *list);
 bool menu_item_in_settings_mode(const struct menu_item_ex *item);
 
 void do_setting_from_menu(const struct menu_item_ex *temp,
@@ -184,6 +193,9 @@ int do_menu(const struct menu_item_ex *menu, int *start_selected,
 
 /* Draw the menu's first frame as do_menu() would, without running it. */
 void menu_paint(const struct menu_item_ex *menu, int selected);
+#ifdef SIMULATOR
+int menu_sim_row_ink(const struct menu_item_ex *menu, int item);
+#endif
 
 struct ui_scene;
 /* Link the next top-level menu call to its peer across root dispatch. */
@@ -199,8 +211,9 @@ void menu_link_scene(struct ui_scene *scene, const struct menu_item_ex *menu,
 /*  Use this to put a setting into a menu.
     The setting must appear in settings_list.c.
     If the setting is not configured properly, the menu will display "Not Done yet!"
-    When the user selects this item the setting select screen will load,
-    when that screen exits the user wll be back in the menu */
+    Selecting a setting option_steps_in_place() names steps it to its next
+    value in place; any other setting loads its select
+    screen, and when that screen exits the user is back in the menu */
 #define MENUITEM_SETTING(name,var,callback)                  \
     static const struct menu_item_ex name =                  \
         {MT_SETTING, {.variable = (void*)var},{callback}};

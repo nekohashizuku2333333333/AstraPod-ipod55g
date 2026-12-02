@@ -129,8 +129,8 @@ enum list_row_kind
 {
     LIST_ROW_PLAIN,             /* the list says nothing more */
     LIST_ROW_MENU,              /* opens another menu */
-    LIST_ROW_TOGGLE,            /* an on/off setting */
-    LIST_ROW_SETTING,           /* a setting with a choice or a number */
+    LIST_ROW_TOGGLE,            /* a setting Select changes in place */
+    LIST_ROW_SETTING,           /* a setting Select opens a picker for */
     LIST_ROW_ACTION,            /* does something, or goes somewhere */
     LIST_ROW_COMMAND,           /* a library list's own row: [Random] and kin */
     LIST_ROW_CONTAINER,         /* a library item that lists its contents */
@@ -139,6 +139,7 @@ enum list_row_kind
     LIST_ROW_OPTION,            /* one of a setting's values, in its picker */
     LIST_ROW_CUSTOM,            /* a view from tagnavi_custom.config */
     LIST_ROW_CUSTOM_MENU,       /* opens a menu from tagnavi_custom.config */
+    LIST_ROW_VIDEO,             /* a video that plays */
 };
 typedef enum list_row_kind list_get_kind(int selected_item, void * data);
 /* Range callback: where a number setting's value sits in its
@@ -150,6 +151,31 @@ typedef int list_get_range(int selected_item, void * data);
  * playing now.
  */
 typedef bool list_is_playing(int selected_item, void * data);
+
+/* What a split-screen menu shows beside its rows for the selected row, under
+ * a theme with style.menu_pane=split. A list without the callback stays full
+ * width. The callback may set `art` to the picture's enum stock_art_id; it
+ * is -1 on entry. */
+enum list_pane_kind
+{
+    LIST_PANE_INFO,             /* the row's name, tile and value */
+    LIST_PANE_CATEGORY,         /* the row's picture and name */
+    LIST_PANE_ART,              /* a slideshow of the library's covers */
+    LIST_PANE_PLAYING,          /* the playing track */
+    LIST_PANE_DEVICE,           /* the player's name and free space */
+    LIST_PANE_SHUFFLE,          /* the player's name and song count */
+    LIST_PANE_PICTURE,          /* what menu_pane_set_picture() last gave */
+    LIST_PANE_PHOTO,            /* photos from menu_pane_set_photos() */
+};
+typedef enum list_pane_kind list_get_pane(int selected_item, void * data,
+                                          int *art);
+
+/* Emit a child's title (-1) and labels. A pending background scan returns
+ * false so the idle renderer polls it again with the same token. */
+typedef void list_child_text(int row, const char *text, void *context);
+typedef bool list_get_child_texts(int item, void *data, int rows,
+                                 unsigned token, list_child_text *text,
+                                 void *context);
 
 /* The icon-sized status cell is already clipped and active for this callback. */
 typedef bool list_draw_status(int selected_item, void *data,
@@ -194,6 +220,8 @@ struct gui_synclist
     bool talk_menu;
     bool wraparound;
     bool scroll_paginated;
+    /* Load missing visible glyphs before the frame can reach the panel. */
+    bool require_row_glyphs;
     /* whether the text of the whole items of the list have to be
      * scrolled or only for the selected item */
     bool scroll_all;
@@ -215,6 +243,8 @@ struct gui_synclist
      * Lets a list (e.g. the database album list) ask for taller rows without a
      * per-item callback -- every row is this height. */
     int line_height_override;
+    bool value_below;                  /* two-line row with a subtitle */
+    bool video_rows;                   /* value_below, as stock's Videos */
     list_get_name *callback_get_item_name;
     list_speak_item *callback_speak_item;
     list_draw_item *callback_draw_item;
@@ -237,8 +267,10 @@ struct gui_synclist
     list_get_range *callback_get_item_range;    /* ...and where it sits */
     list_is_playing *callback_item_is_playing;
     list_get_name *callback_get_item_description;
+    list_get_name *callback_get_item_subtitle;
     list_get_name *callback_get_index_key;
     list_draw_status *callback_draw_status;
+    list_get_pane *callback_get_item_pane;
     /* Number from the last row up when a list is sorted newest first. The
      * oldest track stays numbered 1. */
     bool count_down;
@@ -246,10 +278,14 @@ struct gui_synclist
     bool show_notes;
     bool default_viewport;
     const struct list_header *header;
+    const char *footer;
+    const char *empty_title, *empty_hint;
 
     /* Changes whenever the items may have: init, the item count or the kind
      * callback. Unique across lists, so a reused struct gets a new one. */
     unsigned generation;
+    /* Lets an idle list load the glyphs of the pages its rows open. */
+    list_get_child_texts *callback_child_texts;
 };
 
 
@@ -290,14 +326,26 @@ extern void gui_synclist_set_unnumbered(struct gui_synclist * lists,
 /* Optional notes for the selected item. */
 extern void gui_synclist_set_description_callback(struct gui_synclist * lists,
                                                   list_get_name callback);
+/* Optional letter-jump key for a row: a key of quickscroll_key_of() or a
+ * group label such as a year. Empty or NULL files the row by its name. */
 extern void gui_synclist_set_index_key_callback(struct gui_synclist * lists,
                                                 list_get_name callback);
+/* Optional content pane beside the rows. */
+extern void gui_synclist_set_pane_callback(struct gui_synclist * lists,
+                                           list_get_pane callback);
+/* Optional texts of the page each row opens, so their glyphs load before
+ * the page does. */
+extern void gui_synclist_set_child_texts_callback(struct gui_synclist * lists,
+                                                  list_get_child_texts callback);
 /* Optional status cell for each visible row. */
 extern void gui_synclist_set_status_callback(struct gui_synclist * lists,
                                              list_draw_status callback);
 void gui_synclist_set_header(struct gui_synclist *list, const struct list_header *header);
 void gui_synclist_set_notes(struct gui_synclist *list, bool show);
 void gui_synclist_draw_status(struct gui_synclist *list);
+/* True while the selection is still travelling. Its frames reach the LCD
+ * themselves, so a wait for input need not submit the whole screen. */
+bool gui_synclist_moving(const struct gui_synclist *list);
 /* Repaint a region of the main list's last backdrop without submitting it. */
 bool gui_synclist_paint_background(const struct gui_synclist *list,
                                    const struct viewport *region);
@@ -369,6 +417,8 @@ struct simplelist_info {
     bool scroll_all;
     bool hide_theme;
     bool speak_onshow; /* list speaks first item or 'empty list' */
+    bool fruit_nav;
+    bool page_with_left_right;
     bool wps_on_play;  /* PLAY exits with selection == -2, meaning "go to the
                           playing screen". Only for callers that can act on it:
                           the settings lists have no GO_TO_* to return, and
@@ -392,8 +442,10 @@ struct simplelist_info {
     list_get_color *get_color;
     list_get_kind *get_kind; /* can be NULL; every row is then plain */
     list_get_name *get_value; /* can be NULL; a setting row's value */
+    list_get_name *get_subtitle; /* a second line below the row label */
     list_get_range *get_range; /* can be NULL; a setting row's percentage */
     list_get_albumart *get_albumart; /* can be NULL for no art */
+    bool video_rows;   /* the value is a second line, as stock's Videos */
     int row_height; /* 0 uses the theme */
     struct list_selection_color *selection_color;
     void *callback_data; /* data for callbacks */

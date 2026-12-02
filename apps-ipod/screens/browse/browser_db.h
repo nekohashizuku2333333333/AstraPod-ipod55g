@@ -84,20 +84,44 @@ void browser_db_clear_shortcut_base(void);
  * <All tracks>/<Random> rows), or -1 for no preference. Clears the request, so
  * only the load that made it is affected -- call once, right after selecting. */
 int browser_db_take_pending_top_item(void);
+/* A row's letter-jump key: a track's number or an album's year where the
+ * list runs by them, the letter of a name sorted past The/A/An, or none in
+ * a list of genres. */
+bool browser_db_index_key(struct browser_context *c, int id, char *buf, size_t size);
 /* As browser_db_get_entry_name(), with what the row shows beside the name --
  * an album's year, under Show Year in Album Lists. For drawing only: the name
  * itself is what titles, keys and playlist names are made from. */
-bool browser_db_index_key(struct browser_context *c, int id, char *buf, size_t size);
 char* browser_db_get_display_name(struct browser_context *c, int id,
                                   char* buf, size_t bufsize);
 char* browser_db_get_entry_name(struct browser_context *c, int id,
                                     char* buf, size_t bufsize);
 bool browser_db_current_playlist_insert(int position, bool queue);
 int browser_db_add_to_playlist(const char* playlist, bool new_playlist);
+bool browser_db_child_texts(struct browser_context *c, int item, int rows,
+                            list_child_text *text, void *context);
 char *browser_db_get_title(struct browser_context* c);
 int browser_db_get_attr(struct browser_context* c);
 bool browser_db_is_album_list(struct browser_context* c);
 bool browser_db_is_artist_list(struct browser_context* c);
+/* Private browse instructions reached from the stock Music and Home rows. */
+#define BROWSER_DB_MENU_FRUIT "fruit"
+enum fruit_browse_kind {
+    FRUIT_BROWSE_ARTISTS, FRUIT_BROWSE_ALBUMS, FRUIT_BROWSE_SONGS,
+    FRUIT_BROWSE_GENRES, FRUIT_BROWSE_COMPOSERS, FRUIT_BROWSE_COMPILATIONS,
+    FRUIT_BROWSE_AUDIOBOOKS, FRUIT_BROWSE_PODCASTS, FRUIT_BROWSE_ITUNES_U,
+    FRUIT_BROWSE_COUNT
+};
+int browser_db_fruit_count(enum fruit_browse_kind kind);
+struct tagcache_search;
+void browser_db_fruit_music_filter(struct tagcache_search *tcs);
+void browser_db_enter_fruit_match_on_next_load(int tag, long seek,
+                                               long artist_seek,
+                                               const char *title);
+bool browser_db_fruit_active(const struct browser_context *c);
+int browser_db_fruit_row_height(const struct browser_context *c);
+const char *browser_db_fruit_subtitle(struct browser_context *c, int item,
+                                      char *buf, size_t size);
+
 /* True when this browse was reached through a menu row asking about the
  * `spoken` tag -- an audiobook list, at any of its levels. */
 bool browser_db_is_spoken_list(struct browser_context* c);
@@ -336,6 +360,11 @@ int browser_db_selected_root_row(void);
 int browser_db_get_filename(struct browser_context* c, char *buf, int buflen);
 int browser_db_get_custom_action(struct browser_context* c);
 bool browser_db_get_subentry_filename(char *buf, size_t bufsize);
+int browser_db_browse_from_context(long album_seek, long artist_seek,
+                                   const char *title);
+bool browser_db_visit_selection(struct tagcache_search *tcs,
+                                bool (*action_cb)(const char *file_name),
+                                char *buf, size_t size);
 bool browser_db_subentries_do_action(struct tagcache_search *tcs,
                                      bool (*action_cb)(const char *file_name),
                                      char *buf, size_t buf_sz);

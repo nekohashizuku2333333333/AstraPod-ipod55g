@@ -39,13 +39,17 @@
 #include "button.h"
 static bool reported_high_rate;
 #endif
+#ifdef PODBOX_MOTION_PROBE
+#include <stdlib.h>
+#include <stdio.h>
+#endif
 #include "ui/scene.h"
 #include "logfile.h"
 #ifdef HAVE_USB_PODLINK
 #include "screens/playback/cider.h"
 #endif
 #include "system/library_files.h"
-#include "timefuncs.h" /* get_time, mktime */
+#include "timefuncs.h"
 #include "system.h"
 #include "version.h"
 #include "kernel.h"
@@ -81,6 +85,7 @@ static bool reported_high_rate;
 #include "iap-usb.h"
 #include "playback.h"
 #include "storage.h"
+#include "system/scrobble_log.h"
 #include "system/app_util.h"
 #include "system/bg_task.h"    /* the headroom a background pass needs */
 #include "system/debug_log.h"
@@ -423,8 +428,6 @@ static struct mutex playback_log_mutex SHAREDBSS_ATTR;
 #define PLAYBACK_LOG_GENERIC 1 /* playback.log: timestamp:elapsed:length:path   */
 #define PLAYBACK_LOG_LASTFM  2 /* /.scrobbler.log in Audioscrobbler .log format */
 
-#define SCROBBLER_LOG_PATH   "/.scrobbler.log"
-#define SCROBBLER_TIMELESS   ""
 #define SCROBBLER_LISTENED_PCT 50   /* played >= this % of a track => rating 'L' */
 #define SCROBBLER_UNTAGGED     "<UNTAGGED>"
 
@@ -436,19 +439,10 @@ static unsigned int playback_log_files(void)
     return mode ? 1u << mode : 0;
 }
 
-/* Open a mode's log for appending. An empty scrobbler log gets the
- * Audioscrobbler header first, however it came to be empty: uploaders that
- * check for it reject the file without it. */
 static int open_playbacklog(int mode)
 {
-    static const char header[] =
-        "#AUDIOSCROBBLER/1.1\n#TZ/UNKNOWN\n"
-        "#CLIENT/Rockbox " TARGET_NAME SCROBBLER_TIMELESS "\n"
-        "#ARTIST\t#ALBUM\t#TITLE\t#TRACKNUM\t#LENGTH\t#RATING\t"
-        "#TIMESTAMP\t#MUSICBRAINZ_TRACKID\n";
     return mode == PLAYBACK_LOG_LASTFM ?
-        logfile_open_header(SCROBBLER_LOG_PATH, header) :
-        logfile_open(PLAYBACK_LOG_PATH);
+        scrobble_log_open() : logfile_open(PLAYBACK_LOG_PATH);
 }
 
 /* Spaces for the tabs and line breaks in the 'n' bytes from 'at' of a line
@@ -979,6 +973,10 @@ static void scratch_mem_init(void *mem)
 }
 
 static int audiobuf_handle;
+/* shrink_callback() holds the block buflib handed it: the audio thread must
+ * not lay out a new one (see audio_fill_file_buffer()) */
+static bool audiobuf_shrinking;
+static bool audiobuf_shrink_refused; /* ...and it turned a start away */
 #define AUDIO_BUFFER_RESERVE (256*1024)
 static size_t filebuflen;
 
@@ -1153,6 +1151,17 @@ static int shrink_callback(int handle, unsigned hints, void* start, size_t old_s
             resume.offset = offset;
     }
 
+#ifdef PODBOX_MOTION_PROBE
+    if (playing && getenv("PODBOX_TRACE_LIST"))
+        fprintf(stderr, "audio shrink tick=%ld wanted=%zu free=%zu\n",
+                (long)current_tick, wanted_size, core_allocatable());
+#endif
+    /* Stopping yields, and the audio thread first finishes the event it has
+     * in hand. Should that free or replace the block, handle and start below
+     * name memory buflib has since given to someone else. */
+    audiobuf_shrinking = true;
+    audiobuf_shrink_refused = false;
+
     /* don't call audio_hard_stop() as it frees this handle */
     if (thread_self() == audio_thread_id)
     {   /* inline case Q_AUDIO_STOP (the forced-stop response)
@@ -1165,9 +1174,17 @@ static int shrink_callback(int handle, unsigned hints, void* start, size_t old_s
     voice_stop();
     buffering_drop_damage();
 
+    /* Released while we waited: the space is free already */
+    if (audiobuf_handle != handle)
+    {
+        audiobuf_shrinking = false;
+        return BUFLIB_CB_OK;
+    }
+
     /* we should be free to change the buffer now */
     if (give_up)
     {
+        audiobuf_shrinking = false;
         buffer_state = AUDIOBUF_STATE_TRASHED;
         audiobuf_handle = core_free(audiobuf_handle);
         return BUFLIB_CB_OK;
@@ -1186,7 +1203,13 @@ static int shrink_callback(int handle, unsigned hints, void* start, size_t old_s
             audio_reset_buffer_noalloc(start + wanted_size);
             break;
     }
-    if (playing || play_queued)
+    audiobuf_shrinking = false;
+
+    /* A start audio_fill_file_buffer() turned away begins its track again */
+    if (audiobuf_shrink_refused && !playing && !play_queued)
+        resume = (struct audio_resume_info){ 0 };
+
+    if (playing || play_queued || audiobuf_shrink_refused)
     {
         /* post, to make subsequent calls not break the resume position */
         audio_queue_post(Q_AUDIO_PLAY, (intptr_t)&resume);
@@ -1236,6 +1259,12 @@ static void audio_reset_buffer(void)
 #endif
         /* The menu releases its snapshots before a handoff takes the display. */
         reserve += display_reserve;
+#ifdef IPOD_6G
+        /* Cover Flow holds its own page and artwork staging in addition to
+         * the scene workspace. Leave those frames out of the art worker's
+         * scratch budget while the screen is open. */
+        reserve += 2 * (FRAMEBUFFER_SIZE + BUFLIB_ALLOC_OVERHEAD + sizeof(intptr_t));
+#endif
         extern void sm1_ahead_check_pool(size_t,size_t);
         sm1_ahead_check_pool(filebuflen,reserve+scratch_mem_size()+AUDIO_BUFFER_RESERVE);
         size_t layout = pcmbuf_size_reqd() + scratch_mem_size()
@@ -1550,7 +1579,11 @@ static void write_playbacklog(struct mp3entry *id3)
     /* Before core_get_data(): the RTC read can block, and a compaction then
      * moves the buffer */
     if (id3 && id3->elapsed > PLAYBACK_LOG_MIN_ELAPSED_MS)
-        timestamp = mktime(get_time());
+    {
+        time_t now = get_time_utc();
+        if (now >= 0)
+            timestamp = now;
+    }
     /* if the user just enabled playback logging rather than stopping playback
      * to allocate a buffer or if buffer too large just flush direct to disk
      * buffer will attempt to be allocated next start-up */
@@ -3008,6 +3041,13 @@ static int audio_fill_file_buffer(void)
     if (buffer_state != AUDIOBUF_STATE_INITIALIZED ||
         !pcmbuf_is_same_size())
     {
+        /* shrink_callback() is waiting for this thread to stop, and lays
+         * the buffer out and restarts playback itself afterwards */
+        if (audiobuf_shrinking)
+        {
+            audiobuf_shrink_refused = true;
+            return LOAD_TRACK_ERR_FAILED;
+        }
         audio_reset_buffer();
     }
 

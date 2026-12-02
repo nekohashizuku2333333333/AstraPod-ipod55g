@@ -320,6 +320,15 @@ acknowledgements stall. The USB thread owns these states. It detaches before
 local remount on acknowledgement or after the three-second timeout. See
 [HerdRemote Disk Mode](https://github.com/gfhdhytghd/AstraPod-Desktop/blob/master/docs/herdremote-usage.md#disk-mode-control-fu42) for host installation and safety limits.
 
+If Disk Mode stalls on an iPod Classic 6G, copy
+`/.rockbox/usb-handoff.log` the next time the disk mounts on the computer.
+AstraPod writes completed records after the disk returns to the player. The
+file keeps the last 20 handoffs. Sort by the leading hexadecimal record number
+to read the records in order. Each `q=` field names a queue that owed an
+acknowledgement. `ackN` points to the Nth `ack=` field on that line. `missing`
+means the queue did not acknowledge the request. `unconfirmed` means at least
+one acknowledgement could not be matched to a queue.
+
 ## Rust firmware build requirement
 
 PodLink firmware is Rust-only. Native normal ipod6g builds always link
@@ -754,3 +763,19 @@ Only absolute paths under `/Music/PodLink/` on the internal volume are
 deletable. This includes the Jellyfin subdirectory. After `MS3 DELETED`,
 send `MS1 REFRESH` to queue the database update. Disconnect also queues
 any pending update.
+
+
+## Computer clock sync
+
+The resident transport replies to `tz\t?` with `tz\t1` and routes `TS` TEXT records to
+the clock mailbox. See [Computer clock sync](podbox/herdremote-protocol.md#computer-clock-sync-follow-up-19)
+for the legacy and extended layouts, the UTC offset convention and the
+player settings.
+
+## Resident Rufin artwork fill
+
+The `artbulk1` extension uses the negotiated PLNK BINARY payload size
+(up to 16364 bytes) and the ordinary `cg` artwork credit window. The daemon
+rechecks foreground work before each low-priority bulk frame. See
+[the Cider protocol](podbox/cider-remote-protocol.md#rufin-idle-bulk-fill-artbulk1) for
+the records and fallback.

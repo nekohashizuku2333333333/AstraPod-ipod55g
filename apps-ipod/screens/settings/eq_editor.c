@@ -248,6 +248,7 @@ int eq_presets_screen(void)
 
     simplelist_info_init(&info, str(LANG_EQUALIZER_PRESETS),
                          BUILTIN_COUNT + preset_file_count, NULL);
+    info.fruit_nav = true;
     info.get_name = preset_get_name;
     info.get_kind = preset_get_kind;
     info.action_callback = preset_action;
@@ -256,7 +257,10 @@ int eq_presets_screen(void)
     if (global_settings.talk_menu)
         info.speak_onshow = true;
 
+    struct ui_scene scene = {0};
+    ui_scene_open_page(&scene, "eq-presets-push");
     usb = simplelist_show_list(&info);
+    ui_scene_close_modal(&scene, !usb, "eq-presets-pop");
     if (usb || info.selection < 0)
     {
         restore_saved();
@@ -1094,6 +1098,7 @@ static bool select_menu(void)
 
     action_wait_for_release();
     simplelist_info_init(&info, str(LANG_EQUALIZER), SM_COUNT, NULL);
+    info.fruit_nav = true;
     info.get_name = sm_get_name;
     info.get_kind = sm_get_kind;
     info.get_value = sm_get_value;
@@ -1151,6 +1156,7 @@ static int confirm_exit(void)
         return 1;
     simplelist_info_init(&info, str(LANG_EQUALIZER_UNSAVED), ARRAYLEN(lang),
                          (void *)lang);
+    info.fruit_nav = true;
     info.get_name = confirm_get_name;
     info.action_callback = confirm_action;
     info.title_icon = Icon_EQ;
@@ -1197,7 +1203,9 @@ int eq_editor_screen(void)
     cpu_boost(true);
 #endif
     /* Play held is Compare here, and held long enough it would power off */
-    button_set_sw_poweroff_state(false);
+    bool wheel_band = true;
+    if (!ui_wheel_navigation())
+        button_set_sw_poweroff_state(false);
     speak_band();
 
     while (true)
@@ -1216,6 +1224,23 @@ int eq_editor_screen(void)
         redraw = true;
 
         action = get_action(CONTEXT_SETTINGS_EQ, HZ / 4);
+
+        if (ui_wheel_navigation())
+        {
+            if (action == ACTION_TIME_DOWN)
+            {
+                wheel_band = !wheel_band;
+                action = ACTION_REDRAW;
+            }
+            else if (wheel_band &&
+                     (action == ACTION_SETTINGS_INC ||
+                      action == ACTION_SETTINGS_INCREPEAT))
+                action = ACTION_STD_NEXT;
+            else if (wheel_band &&
+                     (action == ACTION_SETTINGS_DEC ||
+                      action == ACTION_SETTINGS_DECREPEAT))
+                action = ACTION_STD_PREV;
+        }
 
         if (action == ACTION_NONE)
         {

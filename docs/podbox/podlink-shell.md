@@ -23,6 +23,52 @@ python3 podlink_shell.py --serial USB_SERIAL open-bench
 `record-stop` 直接交给录音器。录音器关闭文件并更新录音状态后确认完成。
 其他命令的计数表示界面处理进度。PCM 等测试结果由相应诊断功能提供。
 
+## 远程 Hold
+
+```sh
+python3 podlink_shell.py --serial USB_SERIAL hold on
+python3 podlink_shell.py --serial USB_SERIAL --json hold get
+python3 podlink_shell.py --serial USB_SERIAL hold off
+```
+
+`hold on` 启用虚拟 Hold，沿用实体 Hold 的背光设置和屏幕休眠延时。
+`hold off` 解除虚拟 Hold。实体开关仍可锁定播放器。点击实体按键、
+USB 取消配置或重启会清除虚拟 Hold。转盘忽略触摸和滚动，同时保留实体按键的
+检测。比较两种 Hold 的耗电时，实体开关还会切断转盘电源并停止控制器时钟。
+`hold get` 返回虚拟 Hold、有效 Hold、背光及 LCD 的当前状态。背光和 LCD
+在各自的线程切换，提交命令后可以再次查询。
+
+协议使用 EP0 请求 `0x5d`、索引 `0x4956`。OUT 值 0 和 1 分别解除和启用
+虚拟 Hold，负载为空。IN 值 0 返回一字节，位 0 至 3 分别表示虚拟 Hold、
+有效 Hold、背光点亮和 LCD 唤醒。
+
+## 视频诊断
+
+在 AstraPod-Desktop 目录运行以下命令。把 `USB_SERIAL` 换成设备序列号。
+保持 HerdRemote 运行，以便 `log-fetch` 借用串口。
+
+```sh
+python3 podlink_shell.py --serial USB_SERIAL debug "Video probe"
+python3 podlink_shell.py --serial USB_SERIAL status
+python3 podlink_shell.py --serial USB_SERIAL log-fetch /.rockbox/video-probe.log ./video-probe.log
+```
+
+`debug` 提交命令。等 `status` 的 `submitted` 和 `completed` 相等后下载。
+也可以在机身的 Debug 菜单选择 **Video probe**。
+
+探针会停止当前音频，扫描 `/Videos` 中的 MP4 和 M4V 文件。
+支持扫描 7 层子目录。每个文件最多解码 8 个视频样本。
+报告记录内存预算、索引、VPU 初始化和逐样本返回码。
+探针不启动 AAC、不显示画面，也不改续播进度。
+正常播放的失败记录也会追加到同一文件。
+
+`decoder-configure` 的 `-1`、`-2`、`-3` 分别表示配置封装、SPS、PPS 错误。
+`sample-decode` 的 `-1`、`-2`、`-3` 分别表示码流错误、VPU 超时、VPU 状态错误。
+解码返回 `1` 表示输出一帧。返回 `0` 表示样本没有输出帧。
+
+`log-fetch` 用 MS3 的 `STREAM SAMPLE` 下载许可名单中的文件。
+`/.rockbox/video-probe.log` 在许可名单中。
+
 ## 播放诊断
 
 ```sh
@@ -148,6 +194,19 @@ python3 podlink_shell.py --serial USB_SERIAL settings-action "Update Database" -
 
 每个动作都必须加 `--yes`。播放器仍按原有流程显示界面和确认提示。
 如果播放器要求确认，请在机身选择。动作打开后，等待其结束或退出界面，再发送下一条命令。
+
+## 电池校准
+
+```sh
+python3 podlink_shell.py --serial USB_SERIAL --json settings-get battery-calibration
+python3 podlink_shell.py --serial USB_SERIAL settings-set battery-calibration reset
+```
+
+- `charge` 和 `discharge` 分别显示充电和放电校准。各项包含平滑后的参考电压
+  `mv`、当前满电阈值 `full_mv`、上次采样数量 `samples` 和记录时间
+  `recorded_at`。电压单位为 mV。时间以设备本地时钟计算，自 1970 年起按秒计。
+  参考电压为 0 表示尚未校准。时间为 0 表示设备时钟无效或尚未校准。
+- `reset` 清除两项校准，从原厂曲线重新开始。用户电压表继续优先。
 
 ## 插件测试与截图
 

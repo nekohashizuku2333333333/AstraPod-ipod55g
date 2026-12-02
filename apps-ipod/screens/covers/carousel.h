@@ -45,6 +45,8 @@ typedef fb_data pix_t;
 
 /* Number of slide slots the engine keeps decoded at once. */
 #define SLIDE_CACHE_SIZE 100
+#define ALBUM_COVERS_NUM_SLIDES 6
+#define CIDER_COVER_LEAD 4
 
 /* Caption geometry, owned by the engine because three things have to agree on
  * it: each model's draw_text() places the text, and init() reserves a band of
@@ -101,6 +103,16 @@ struct carousel_album_header {
     char title[CAROUSEL_TRACK_TEXT], artist[CAROUSEL_TRACK_TEXT];
 };
 
+/* An album as the track playing names it, kept past the screen's index so
+ * Now Playing can tell whether Cover Flow's centre holds that track. A
+ * shared title is one another album of the index also has; such an album
+ * also needs its artist to match. */
+struct carousel_album_key {
+    bool remote, shared_title;
+    char title[TAGCACHE_BUFSZ], artist[TAGCACHE_BUFSZ];
+    char art[65];
+};
+
 /* The seam between the generic coverflow engine and the data it shows. */
 struct carousel_model {
     int  (*build_index)(void);                         /* build the slide data; SUCCESS/ERROR_* */
@@ -122,9 +134,11 @@ struct carousel_model {
     void (*speak)(int index); /* say a slide, once it comes to rest */
     bool owns_cache_version;                           /* honours pf_cfg.cache_version */
     const char *title;                                 /* status-bar title */
+    const char *stock_title;   /* its title under the stock look; NULL = title */
     const char *motion_trace;                          /* optional frame-log route */
     bool external;                                    /* independent library */
-    bool (*read_art)(int index, struct bitmap *bitmap); /* native columns */
+    /* Native columns and the version of the pixels actually copied. */
+    bool (*read_art)(int index, struct bitmap *bitmap, unsigned int *version);
     unsigned int (*art_version)(int index);
     void (*blur_source)(int index, struct album_blur_source *source);
     void (*tick)(void);                                /* nonblocking provider */
@@ -134,6 +148,7 @@ struct carousel_model {
                       const struct panel_cache_row *row);
     int (*panel_play_status)(void);                    /* 0 pending, +1 success, -1 error */
     bool (*remember)(int index);                       /* update resume state in RAM */
+    bool (*album_key)(int index, struct carousel_album_key *key);
 };
 
 /* Engine-owned persistent config for the album carousel (cache version + resume
@@ -229,7 +244,8 @@ void carousel_forget_resume(void);
 bool carousel_wps_pending(void);
 bool carousel_wps_present_pending(void);
 struct wps_state;
-void carousel_wps_present(const struct wps_state *state);
+void carousel_wps_present(struct wps_state *state);
+void carousel_wps_note_playlist(uint32_t elapsed, bool started);
 void carousel_wps_capture_return(uint32_t action_us);
 void carousel_wps_begin(void);
 void carousel_wps_end(bool back);

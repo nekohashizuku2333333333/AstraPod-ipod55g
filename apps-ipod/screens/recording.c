@@ -22,6 +22,7 @@
  ****************************************************************************/
 
 #include "config.h"
+#include "ui/native_theme_runtime.h"
 
 #include <stdio.h>
 #include <stdbool.h>
@@ -51,6 +52,7 @@
 #include "draw/screen_access.h"
 #include "audio/peak_meter.h"
 #include "widgets/menu.h"
+#include "ui/scene.h"
 #include "timefuncs.h"
 #include "debug.h"
 #include "system/app_util.h"
@@ -1295,6 +1297,14 @@ bool recording_screen(bool no_source)
             recording_start_automatic = false;
         }
 
+        if (ui_wheel_navigation() && (button_status() & BUTTON_SELECT))
+        {
+            if (button == ACTION_STD_NEXT || button == ACTION_STD_NEXTREPEAT)
+                button = ACTION_SETTINGS_INC;
+            else if (button == ACTION_STD_PREV || button == ACTION_STD_PREVREPEAT)
+                button = ACTION_SETTINGS_DEC;
+        }
+
         /* let list handle the button */
         gui_synclist_do_button(&lists, &button);
 
@@ -1607,7 +1617,7 @@ bool recording_screen(bool no_source)
                    draw attention */
                 /* Don't use language string unless agreed upon to make this
                    method permanent - could do something in the statusbar */
-                snprintf(buf, sizeof(buf), "Warning: %08lX",
+                snprintf(buf, sizeof(buf), str(LANG_RECORDING_WARNING_HEX),
                          (unsigned long)pcm_rec_get_warnings());
             }
             else
@@ -2046,7 +2056,11 @@ static int open_recording(void)
     }
 
 #endif
-    return recording_screen(false) ? MENU_ATTACHED_USB : 0;
+    struct ui_scene scene = {0};
+    ui_scene_open_page(&scene, "recording-push");
+    bool usb = recording_screen(false);
+    ui_scene_close_modal(&scene, !usb, "recording-pop");
+    return usb ? MENU_ATTACHED_USB : 0;
 }
 
 MENUITEM_FUNCTION(recording_entry, MENU_FUNC_CHECK_RETVAL,

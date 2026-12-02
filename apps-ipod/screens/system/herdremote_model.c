@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <limits.h>
 #include "herdremote_model.h"
 
 /* PodLink's largest message with this firmware; D's input needs it */
@@ -94,7 +95,7 @@ static int apply_workspaces(struct hr_model *m, const char *count_text,
 {
     char *f[HR_MAX_FIELDS], *record;
     int n = 0;
-    bool same = true;
+    bool same = true, same_layout = true;
     int t3_start = -1;
     while ((record = next_record(cursor)) && n < HR_MAX_WS)
     {
@@ -116,15 +117,16 @@ static int apply_workspaces(struct hr_model *m, const char *count_text,
         w->done = number(f[4]);
         w->idle = number(f[5]);
         hr_copy(w->label, f[6], sizeof w->label);
-        const struct hr_workspace *old = find_ws(m, w->id);
+        const struct hr_workspace *old = n <= m->nws &&
+            !strcmp(m->ws[n - 1].id, w->id) ? &m->ws[n - 1] : find_ws(m, w->id);
+        if (old != &m->ws[n - 1] || strcmp(old->label, w->label))
+            same_layout = false;
         if (old && old->working == w->working &&
             old->waiting == w->waiting && old->done == w->done &&
             old->idle == w->idle)
         {
             w->tab1 = old->tab1;
             w->other = old->other;
-            if (old != &m->ws[n - 1] || strcmp(old->label, w->label))
-                same = false;
         }
         else
         {
@@ -142,16 +144,18 @@ static int apply_workspaces(struct hr_model *m, const char *count_text,
             declared != n)
             return 0;
     }
-    m->ws_shown_changed = !same || n != m->nws;
+    m->ws_layout_changed = !same_layout || n != m->nws;
+    m->ws_shown_changed = !same || m->ws_layout_changed;
     memcpy(m->ws, new_ws, n * sizeof new_ws[0]);
     m->nws = n;
+    m->workspaces_seen = true;
     return 'W';
 }
 
 /* A state letter as S sends it, or '-' */
 static char state(const char *s)
 {
-    return s[0] && strchr("bwdiu", s[0]) && !s[1] ? s[0] : '-';
+    return s[0] && strchr("bfwdiu", s[0]) && !s[1] ? s[0] : '-';
 }
 
 /* S refers to W's workspaces by id; one W does not name is left out. The
@@ -171,15 +175,26 @@ static int apply_status(struct hr_model *m, char **cursor)
     }
     m->ws_shown_changed = false;
     for (int i = 0; i < n; i++)
-        for (int j = 0; j < m->nws; j++)
-            if (!strcmp(m->ws[j].id, new_ws[i].id))
-            {
-                if (m->ws[j].tab1 != new_ws[i].tab1 ||
-                    m->ws[j].other != new_ws[i].other)
-                    m->ws_shown_changed = true;
-                m->ws[j].tab1 = new_ws[i].tab1;
-                m->ws[j].other = new_ws[i].other;
-            }
+    {
+        struct hr_workspace *w = i < m->nws &&
+            !strcmp(m->ws[i].id, new_ws[i].id) ? &m->ws[i] : NULL;
+        if (!w)
+        {
+            for (int j = 0; j < m->nws; j++)
+                if (!strcmp(m->ws[j].id, new_ws[i].id))
+                {
+                    w = &m->ws[j];
+                    break;
+                }
+        }
+        if (w)
+        {
+            m->ws_shown_changed |= w->tab1 != new_ws[i].tab1 ||
+                                   w->other != new_ws[i].other;
+            w->tab1 = new_ws[i].tab1;
+            w->other = new_ws[i].other;
+        }
+    }
     return 'S';
 }
 
@@ -367,14 +382,17 @@ static bool small_count(const char *s, int max, bool clamp, int *out)
     return true;
 }
 
-static bool action_field(const char *s, size_t size)
+static bool field_text(const char *s)
 {
-    if (!s[0] || strlen(s) >= size)
-        return false;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++)
         if (*p < ' ' || *p == 127)
             return false;
     return true;
+}
+
+static bool action_field(const char *s, size_t size)
+{
+    return s[0] && strlen(s) < size && field_text(s);
 }
 
 static int apply_actions(struct hr_model *m, const char *target,
@@ -576,6 +594,41 @@ static int apply_usage(struct hr_model *m, char **head, int nhead,
     return 'U';
 }
 
+static bool t3_event_id(const char *s, char kind, size_t size)
+{
+    size_t len = strlen(s);
+    /* Never cut a deep-link ID: its prefix can name another target. */
+    if (len <= 3 || len >= size || s[0] != 't' || s[1] != '3' || s[2] != kind)
+        return false;
+    for (const char *p = s + 3; *p; p++)
+        if (*p < '0' || *p > '9')
+            return false;
+    return true;
+}
+
+static int apply_event(struct hr_model *m, char **f)
+{
+    enum hr_event_kind kind;
+    if (!strcmp(f[1], "fail"))
+        kind = HR_EVENT_FAIL;
+    else if (!strcmp(f[1], "done"))
+        kind = HR_EVENT_DONE;
+    else
+        return 0;
+    struct hr_event *e = &m->event;
+    if (!t3_event_id(f[2], 'p', sizeof e->project) ||
+        !t3_event_id(f[3], 't', sizeof e->thread) ||
+        !field_text(f[4]) || !field_text(f[5]) || !field_text(f[6]))
+        return 0;
+    e->kind = kind;
+    strcpy(e->project, f[2]);
+    strcpy(e->thread, f[3]);
+    hr_copy(e->project_label, f[4], sizeof e->project_label);
+    hr_copy(e->thread_title, f[5], sizeof e->thread_title);
+    hr_copy(e->summary, f[6], sizeof e->summary);
+    return 'E';
+}
+
 int hr_model_apply(struct hr_model *m, const char *data, unsigned int length)
 {
     char *f[HR_MAX_FIELDS];
@@ -595,7 +648,30 @@ int hr_model_apply(struct hr_model *m, const char *data, unsigned int length)
         if (number(f[1]) != 1)
             return 0;
         m->hello = true;
+        m->thread_list = false;
         return 'H';
+    }
+    if (!strcmp(type, "TL") && n == 2 && !strcmp(f[1], "1") &&
+        (!cursor || !*cursor))
+    {
+        m->thread_list = true;
+        return 'L';
+    }
+    if (!strcmp(type, "M") && n == 2 && (!cursor || !*cursor))
+    {
+        enum hr_mode mode = !strcmp(f[1], "t3") ? HR_MODE_T3 :
+                            !strcmp(f[1], "herdr") ? HR_MODE_HERDR : HR_MODE_UNKNOWN;
+        if (mode == HR_MODE_UNKNOWN)
+            return 0;
+        if (mode != m->mode)
+        {
+            bool hello = m->hello, thread_list = m->thread_list;
+            hr_model_reset(m);
+            m->hello = hello;
+            m->thread_list = thread_list;
+            m->mode = mode;
+        }
+        return 'M';
     }
     if (!strcmp(type, "W") && n == 2)
         return apply_workspaces(m, f[1], &cursor);
@@ -635,16 +711,29 @@ int hr_model_apply(struct hr_model *m, const char *data, unsigned int length)
         m->voice = f[1][0];
         return 'V';
     }
-    if (!strcmp(type, "T") && n == 3)
+    if (!strcmp(type, "T") && (n == 3 || n == 4))
     {
-        m->herdr_age = number(f[1]);
+        int age;
+        if (n == 3)
+            age = number(f[1]);
+        else if ((cursor && *cursor) ||
+                 !small_count(f[1], INT_MAX, false, &age) || age < 0 ||
+                 (strcmp(f[2], "0") && strcmp(f[2], "1")) ||
+                 (strcmp(f[3], "0") && strcmp(f[3], "1")))
+            return 0;
+        m->tick_seen = true;
+        m->herdr_age = age;
         m->herdr_ok = f[2][0] == '1';
+        m->t3_health_known = n == 4;
+        m->t3_ok = n == 4 && f[3][0] == '1';
         return 'T';
     }
     if (!strcmp(type, "T") && n == 7)
         return apply_tabs(m, f, n, &cursor);
     if (!strcmp(type, "D") && (!cursor || !*cursor))
         return apply_detail(m, f, n);
+    if (!strcmp(type, "E") && n == 7 && (!cursor || !*cursor))
+        return apply_event(m, f);
     return 0;
 }
 
@@ -717,6 +806,21 @@ const struct hr_question *hr_model_next_popup(const struct hr_model *m,
 void hr_model_reset(struct hr_model *m)
 {
     memset(m, 0, sizeof *m);
+}
+
+void hr_model_link_lost(struct hr_model *m)
+{
+    m->hello = false;
+    m->tick_seen = false;
+    m->herdr_ok = false;
+    m->t3_health_known = false;
+    m->t3_ok = false;
+    m->nquestions = 0;
+    m->actions_target[0] = '\0';
+    m->actions_valid = false;
+    m->nactions = 0;
+    m->result_new = false;
+    m->voice = 0;
 }
 
 const struct hr_question *hr_model_question_for(const struct hr_model *m,

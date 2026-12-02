@@ -47,6 +47,8 @@ static void album_blur_playing_changed(void) {}
 #define ALLOW_SOFTLOCK 0
 #define TIMEOUT_BLOCK -1
 #define SYS_USB_CONNECTED -100
+#define SYS_POWEROFF -101
+static void cover_cancelled(void) {}
 #define IS_SYSEVENT(x) ((x)<0)
 #define UNIT_TIME 1
 #define ARRAYLEN(x) (sizeof(x)/sizeof((x)[0]))
@@ -98,6 +100,8 @@ static unsigned int ncommands,next_request,cancel_request,play_request,loading_r
 static int play_reply;static long play_at;
 static void cider_log(const char*f,...){(void)f;}
 static struct cider_transfer transfer;
+static unsigned int xs_count;
+static char xs_keys[5][65];
 static bool disk_lookup,request_ready,cancel_all;
 static void cider_warm_art(const char*const*k,unsigned int n,const char*t){(void)k;(void)n;(void)t;}
 static int request_calls;
@@ -192,6 +196,12 @@ blocked=true;assert(!cider_prefetch_art("near","M")&&!request_calls);blocked=fal
 assert(cider_prefetch_art("near","M")&&request_calls==1);
 transfer.fill=false;cider_retain_art(visible,1,"M");assert(!transfer.active&&cancel_request==77);
 assert(cider_prefetch_art("near","M")&&request_calls==2);
+/* A pending preview batch owns its XS keys, while M may still upgrade them. */
+strcpy(xs_keys[0],"near");xs_count=1;
+assert(!cider_prefetch_art("near","XS")&&request_calls==2);
+assert(cider_prefetch_art("near","M")&&request_calls==3);
+xs_count=0;
+assert(cider_prefetch_art("near","XS")&&request_calls==4);
 cider_local_play();ncommands=0;local_playing=1;int old_pauses=pauses;
 assert(cider_play("play/library-songs/fail"));play_reply=-1;assert(cider_play_status()==-1&&!active&&local_playing&&pauses==old_pauses);
 assert(cider_play("play/library-songs/timeout"));current_tick+=601;assert(cider_play_status()==-1&&!active);
@@ -229,10 +239,8 @@ state.available=true;ncommands=12;cider_mode_set(CIDER_MODE_SHUFFLE,0);assert(ci
 assert(cider_mode_step(CIDER_MODE_SHUFFLE,1,false)==0&&cider_mode_step(CIDER_MODE_SHUFFLE,0,true)==1);
 for(int v=0;v<5;v++){assert(cider_mode_step(CIDER_MODE_REPEAT,v,false)==(v+1)%5&&cider_mode_step(CIDER_MODE_REPEAT,v,true)==(v+4)%5);}
 assert(cider_mode_step(CIDER_MODE_REPEAT,7,false)==1);
-/* A-B: SELECT marks only in A-B mode; elsewhere it stays swallowed */
-state.repeat=0;memset(&modes,0,sizeof modes);ncommands=0;assert(cider_wps_action(ACTION_WPS_HOTKEY)&&!ncommands);
-state.repeat=CIDER_REPEAT_AB;state.position=5000;state.received=state.position_tick=current_tick;state.rate=1000;cider_wps_update(&w);
-assert(cider_wps_action(ACTION_WPS_HOTKEY)&&ncommands==1&&strstr(commands[0],"\tab-mark\t5000"));
+/* Cider must leave system poweroff to the WPS event handler. */
+ncommands=0;assert(!cider_wps_action(SYS_POWEROFF)&&!ncommands);
 active=false;
 }
 /* FU26c: a song played from a list carries that list ahead of native-play, in order */

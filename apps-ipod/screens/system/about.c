@@ -23,9 +23,11 @@
 #include "ui/native_theme_runtime.h"
 #include "ui/retained.h"
 #include "ui/scene.h"
+#include "ui/stock_art.h"
 #include "widgets/menu.h"
 #include "about_art.h"
 #include "about.h"
+#include "fruit_about.h"
 
 #define AB_PAD     16                    /* from the screen's edges         */
 #define AB_GAP     12                    /* between the text and the code   */
@@ -34,9 +36,6 @@
 #define AB_QR_SIZE ((ABOUT_QR_N + 2 * AB_QR_QUIET) * AB_QR_PX)
 #define AB_TEXT_W  (LCD_WIDTH - 2 * AB_PAD - AB_GAP - AB_QR_SIZE)
 
-static const char ab_tagline[] =
-    "Rockbox specifically and deeply optimized for iPod Classic.";
-static const char ab_licence[] = "GPL v2, no warranty.";
 
 static void ab_draw_logo(struct screen *d, struct viewport *vp, int x, int y)
 {
@@ -142,8 +141,11 @@ static const struct ui_view_ops about_ops = { .paint = about_paint };
 
 int about_screen(void)
 {
+    if (stock_art_ready())
+        return fruit_about_screen();
+
     const struct ui_rect bounds = {0, 0, LCD_WIDTH, LCD_HEIGHT};
-    struct about_page about = { .text = {ab_tagline, rbversion, ab_licence} };
+    struct about_page about = { .text = {str(LANG_ABOUT_TAGLINE), rbversion, str(LANG_ABOUT_LICENSE_TERMS)} };
     struct ui_view view;
     struct ui_page page;
     struct ui_scene scene = {0};
@@ -158,10 +160,10 @@ int about_screen(void)
     if (global_settings.talk_menu)
     {
         talk_force_shutup();
-        talk_text_part(ab_tagline);
+        talk_id(LANG_ABOUT_TAGLINE, true);
         talk_id(LANG_VERSION, true);
         talk_spell(rbversion, true);
-        talk_text_part(ab_licence);
+        talk_id(LANG_ABOUT_LICENSE_TERMS, true);
     }
 
     while (1)

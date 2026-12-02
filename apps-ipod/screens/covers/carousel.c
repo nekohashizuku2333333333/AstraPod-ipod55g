@@ -42,6 +42,10 @@
 #include "string-extra.h"
 #include "system/library_files.h"
 #include "config.h"
+#include "ui/idle.h"
+#ifdef SIMULATOR
+#include "sim/shim-cider.h"
+#endif
 #include "system.h"          /* MIN/MAX/ALIGN_BUFFER/ALIGN_DOWN */
 #include "rbpaths.h"
 #include "input/action.h"           /* get_action/get_custom_action/button_mapping */
@@ -84,6 +88,7 @@
 #include "screens/playback/track_info.h"          /* browse_id3 */
 #include "audio.h"            /* audio_status, audio_current_track */
 #include "screens/playback/quick_screen.h"
+#include "screens/playback/cider_wps.h"
 #include "lcd.h"
 #include "font.h"
 #include "bidi.h"
@@ -98,14 +103,23 @@
 #include "metadata/album_blur.h"
 #include "ui/frame.h"
 #include "ui/statusbar.h"
+#ifdef HAVE_USB_PODLINK
+#include "screens/system/agents_background.h"
+#endif
 #include "ui/native_theme_runtime.h"
+#include "ui/theme_art.h"
 #include "ui/native_wps.h"
+#include "screens/playback/wps.h"
+#include "ui/motion_schedule.h"
 #include "ui/perf.h"
 #include "ui/retained.h"
 #include "album_covers.h"
 #include "carousel.h"
 #include "panel_perf.h"
 #include "stock_motion.h"
+#include "stock_color.h"
+#include "reflection.h"
+#include "ultra_flow.h"
 #include "database/path_key.h"     /* the shared engine: carousel_idx, the model */
 #include "screens/playback/cider.h"
 #include "screens/playback/cider_library.h"
@@ -117,6 +131,8 @@
 #include "lcd-te-s5l8702.h"
 #endif
 #include "ui/scene.h"
+#include "ui/menu_pane.h"
+#include "screens/fruit_menu.h"
 
 /******************************* Globals ***********************************/
 static fb_data *lcd_fb;
@@ -137,6 +153,8 @@ static fb_data *lcd_fb;
 #define PF_SORTING_NEXT (LAST_ACTION_PLACEHOLDER + 3)
 #define PF_SORTING_PREV (LAST_ACTION_PLACEHOLDER + 4)
 #define PF_RANDOM (LAST_ACTION_PLACEHOLDER + 5)
+#define PF_KEY_PREV (LAST_ACTION_PLACEHOLDER + 6)
+#define PF_KEY_NEXT (LAST_ACTION_PLACEHOLDER + 7)
 
 /* Both this fork's targets are CONFIG_KEYPAD == IPOD_4G_PAD (confirmed via
  * firmware/export/config/ipod6g.h and ipodvideo.h), so only that keypad's
@@ -265,7 +283,6 @@ static void pf_update_dynamic_colors(void)
 
 #define MAX_SLIDES_COUNT 10
 /* Flat slots per side and the caption prefetch radius. */
-#define ALBUM_COVERS_NUM_SLIDES 6
 
 /* --- The flat view ---------------------------------------------------------
  * Covers lie face-on, all the same size and all on the same line: two piles
@@ -383,9 +400,6 @@ struct pf_slide_cache
     struct slide_cache cache[SLIDE_CACHE_SIZE];
     int free;
     int used;
-    int left_idx;
-    int right_idx;
-    int center_idx;
 };
 
 struct pf_scroll_line_info {
@@ -449,14 +463,38 @@ int carousel_caption_font(bool bold)
 
 static int pf_vp_y;             /* viewport y-offset (status bar height) */
 static struct viewport pf_vp;   /* PF rendering viewport (below status bar) */
-static bool pf_show_statusbar;  /* Cover Flow never shows the status bar */
+static bool pf_show_statusbar;  /* only the stock look shows the status bar */
+/* The stock look: Cover Flow as the stock firmware draws it, under a theme
+ * with the stock Now Playing layout. The status bar lies over the top
+ * pf_chrome_h rows of the full-screen viewport and nothing else draws
+ * there, and every slide carries its reflection (slide_reflection()).
+ * Fixed for the whole visit, because the slide cache is sized by it. */
+static bool pf_stock;
+static int pf_chrome_h;
+/* The stock look's selected panel row: the theme's selection gradient, a
+ * colour a row of the panel's pitch. */
+static pix_t panel_bar[ALBUM_BLUR_ROW_PITCH];
 static struct ui_scene pf_scene;
 /* Home's album colours, artwork and theme when pf_scene was taken of it. */
 static unsigned pf_scene_palette, pf_scene_art, pf_scene_theme;
-static bool pf_scene_redrawn;
+/* pf_scene holds Home's split menu, which the stock look slides aside. */
+static bool pf_scene_redrawn, pf_scene_split;
+static void bar_drop_free(void);
 static bool pf_wps_entry;
+/* Fruit Company's caption is gone while the menu returns, and on the way in
+ * waits with its status bar until `caption_reveal`. */
+static bool pf_caption_hidden, caption_waits;
+static uint32_t caption_reveal;
+/* How the last entry and leave ran, and the first condition that kept
+ * them from Fruit Company's slide; ui-perf.txt gets it on return. */
+static struct { const char *enter, *enter_why, *leave, *leave_why; } flow_path;
+static const char *pf_scene_failure = "-";
 static bool flat_view(void);
 static bool pf_shown, pf_entry_prepared, cover_resume_dirty;
+/* The entry's first submission releases the loader under the cache lock. */
+static bool pf_hold_reflections;
+static int prefetch_direction;
+static uint32_t pf_entry_requested;
 static int pf_neighbor_light = 256;
 static struct {
     struct ui_scene sheet;
@@ -464,18 +502,39 @@ static struct {
     int index;
     bool panel_open, returning, restored_pixels;
 } wps_handover;
+/* The album centred when the screen last closed, which it opens on again. */
+static struct carousel_album_key pf_left_key;
+static bool pf_left_key_valid;
 
 static void close_album_panel(void);
 static void release_playback_scene(void);
 static bool playback_panel_return(void);
+static bool playback_rise_pending(void);
+static void finish_wps_rise(const char *result, const char *reason,
+                            uint32_t prepare_start, uint32_t prepare_us);
+
+static void discard_menu_scene(void)
+{
+    ui_scene_discard(&pf_scene);
+    menu_pane_resume_cover(false);
+}
 
 void carousel_prepare_transition(void)
 {
     if (pf_entry_prepared || wps_handover.returning)
         return;
-    ui_scene_discard(&pf_scene);
+    pf_entry_requested = USEC_TIMER;
+    discard_menu_scene();
     memset(&pf_scene, 0, sizeof(pf_scene));
     ui_scene_capture_modal(&pf_scene);
+    pf_scene_failure = ui_scene_capture_failure();
+    /* Whether the page taken is a split menu, whichever library, local or
+     * remote, the covers come from. */
+    pf_scene_split = menu_pane_themed() && menu_pane_take_screen();
+    if (pf_scene_split && pf_scene.backdrop_handle > 0 && fruit_menu_active() &&
+        ui_theme_style(UI_STYLE_WPS_LAYOUT) == UI_WPS_LAYOUT_CLASSIC &&
+        !flat_view())
+        menu_pane_hold_cover();
     pf_scene_palette = album_palette_generation();
     pf_scene_art = album_art_generation();
     pf_scene_theme = ui_theme_generation();
@@ -523,7 +582,7 @@ void carousel_cancel_transition(void)
 {
     if (pf_entry_prepared)
     {
-        ui_scene_discard(&pf_scene);
+        discard_menu_scene();
         pf_entry_prepared = false;
     }
 }
@@ -552,7 +611,10 @@ bool carousel_wps_returning(void)
 void carousel_wps_begin(void)
 {
     if (flat_view())
-        ui_scene_show_modal(&wps_handover.sheet, "covers-wps-up");
+    {
+        if (!playback_rise_pending())
+            ui_scene_show_modal(&wps_handover.sheet, "covers-wps-up");
+    }
     else if (wps_handover.panel_open && !playback_panel_return())
     {
         /* A failed local play returns to the panel before WPS starts. */
@@ -566,7 +628,11 @@ int carousel_wps_back(void)
     if (!wps_handover.model)
         return GO_TO_PREVIOUS;
     wps_handover.returning = true;
+#ifdef HAVE_USB_PODLINK
     return wps_handover.model->external ? GO_TO_CIDER : GO_TO_ALBUM_COVERS;
+#else
+    return GO_TO_ALBUM_COVERS;
+#endif
 }
 
 void carousel_wps_end(bool back)
@@ -580,13 +646,14 @@ void carousel_wps_end(bool back)
             pf_wps_entry = true;
         return;
     }
+    finish_wps_rise("skipped", "wps-not-entered", USEC_TIMER, 0);
     release_playback_scene();
     if (wps_handover.model)
     {
         if (wps_handover.panel_open)
             close_album_panel();
         ui_scene_discard(&wps_handover.sheet);
-        ui_scene_discard(&pf_scene);
+        discard_menu_scene();
         pf_wps_entry = false;
         wps_handover.model = NULL;
         wps_handover.returning = false;
@@ -622,12 +689,13 @@ static unsigned motion_frames(unsigned frames)
  * loop, since each learns its own rate and wake phase. The covers are sent
  * apart from the caption so a moving band fits one panel refresh; the album
  * panel sends the whole screen, which does not, and settles at half rate. */
-static struct ui_pace flow_pace, panel_pace;
+static struct ui_pace flow_pace, panel_pace, wps_pace;
 /* The flip's clock, see update_scroll_animation(): its start, the last frame
  * sampled from it and the step's carried remainder. */
 static uint32_t anim_clock;
 static unsigned anim_sampled_frame;
 static int anim_frac;
+static int flat_key_origin = -1;
 /* Direction of the gap on screen. Reversing travel can walk the same
  * geometry backwards, then choose a new gap when it crosses the centre. */
 static int anim_pose_step;
@@ -755,10 +823,26 @@ enum pf_states {
 };
 
 static int pf_state;
+static void carousel_submit(struct ui_dirty_rect dirty, bool still)
+{
+#ifdef HAVE_USB_PODLINK
+    agents_background_overlay(&dirty, still);
+#else
+    (void)still;
+#endif
+    if (dirty.w > 0 && dirty.h > 0)
+        lcd_update_rect(dirty.x, dirty.y, dirty.w, dirty.h);
+#ifdef HAVE_USB_PODLINK
+    agents_background_restore();
+#endif
+}
+
 
 /** code */
 static void pf_clear_band(int y, int h);
+static int slide_priority(int index);
 static bool free_slide_prio(int prio);
+static bool load_ultra_reflection(void);
 static inline bool load_and_prepare_surface(int slide_index,int cache_index,int prio);
 bool load_new_slide(void);
 int load_surface(int);
@@ -775,6 +859,7 @@ static void *owned_buffer, *resume_placeholder;
 static size_t owned_bytes;
 static const struct carousel_model *resume_model;
 static struct db_summary_t resume_index;
+static bool resume_stock;
 void carousel_forget_resume(void)
 {
     if (resume_handle > 0) core_free(resume_handle);
@@ -790,6 +875,7 @@ static bool carousel_save_resume(void)
     memcpy(core_get_data(handle), owned_buffer, owned_bytes);
     resume_handle = handle;
     resume_model = model;
+    resume_stock = pf_stock;
     resume_index = carousel_idx;
     resume_placeholder = pf_placeholder_buf;
     return true;
@@ -797,7 +883,8 @@ static bool carousel_save_resume(void)
 static bool carousel_restore_resume(void *buffer, size_t bytes)
 {
     if (resume_handle <= 0) return false;
-    if (resume_model != model || owned_buffer != buffer || owned_bytes != bytes)
+    if (resume_model != model || resume_stock != pf_stock ||
+        owned_buffer != buffer || owned_bytes != bytes)
     {
         carousel_forget_resume();
         return false;
@@ -1185,6 +1272,16 @@ const struct custom_format format_transposed = {
     .get_size = get_size
 };
 
+static const struct button_mapping cover_navigation[] = {
+    { PF_KEY_PREV, BUTTON_LEFT, BUTTON_NONE },
+    { PF_KEY_NEXT, BUTTON_RIGHT, BUTTON_NONE },
+    { PF_KEY_PREV, BUTTON_LEFT | BUTTON_REPEAT, BUTTON_NONE },
+    { PF_KEY_NEXT, BUTTON_RIGHT | BUTTON_REPEAT, BUTTON_NONE },
+    { ACTION_NONE, BUTTON_LEFT | BUTTON_REL, BUTTON_NONE },
+    { ACTION_NONE, BUTTON_RIGHT | BUTTON_REL, BUTTON_NONE },
+    LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_PLUGIN | 1)
+};
+
 static const struct button_mapping* get_context_map(int context)
 {
     /* action_code_lookup() ORs in CONTEXT_REMOTE for any button with
@@ -1193,6 +1290,8 @@ static const struct button_mapping* get_context_map(int context)
      * pf_contexts[context & ~CONTEXT_PLUGIN] indexes ~2 billion entries
      * past this 2-element array on a remote button press. */
     context &= ~(CONTEXT_LOCKED | CONTEXT_REMOTE);
+    if (context == (CONTEXT_PLUGIN | CONTEXT_CUSTOM))
+        return cover_navigation;
     return pf_contexts[context & ~CONTEXT_PLUGIN];
 }
 
@@ -1267,8 +1366,11 @@ const char *carousel_caption_fit(const char *str, char *buf, size_t size)
 /* The model's title is a phrase, resolved each time it is shown. */
 static const char *model_title(void)
 {
-    return model->external ? cider_remote_name()
-                           : P2STR((unsigned char *)model->title);
+    if (model->external)
+        return cider_remote_name();
+    const char *title = pf_stock && model->stock_title ? model->stock_title
+                                                       : model->title;
+    return P2STR((unsigned char *)title);
 }
 
 void set_scroll_line(const char *str, enum pf_scroll_line_type type)
@@ -1320,12 +1422,14 @@ void set_scroll_line(const char *str, enum pf_scroll_line_type type)
 /* Clip and shift drawing to the caption box for the duration of one caption.
  * Callers restore with carousel_text_end(). Enter this before setting the
  * font or colour: both are properties of the current viewport, so anything
- * set beforehand is lost on the switch. */
+ * set beforehand is lost on the switch. The glyphs blend into whatever is
+ * drawn under them; a band that wants clearing is cleared first. */
 struct viewport *carousel_text_begin(void)
 {
     static struct viewport text_vp;
 
     text_vp = pf_vp;
+    text_vp.drawmode = DRMODE_FG;
     if (pf_vp.width > 2 * PF_TEXT_MARGIN)
     {
         text_vp.x = pf_vp.x + PF_TEXT_MARGIN;
@@ -1515,6 +1619,8 @@ static void thread(void)
 
         if(ev.id != SYS_TIMEOUT) {
             bool usb_pending = false;
+            int exhausted_center = -1, exhausted_direction = 0;
+            unsigned exhausted_generation = 0;
             while (1) {
                 /* Drain the wakeups that piled up while we were loading, and
                  * keep going, rather than abandoning the run to fetch them.
@@ -1544,14 +1650,16 @@ static void thread(void)
                     break;
 
                 buf_ctx_lock();
+                bool slide_upgraded = false;
                 if (model->art_version)
                 {
+                    const int radius = ALBUM_COVERS_NUM_SLIDES + CIDER_COVER_LEAD;
+                    int best_slot = -1, best_prio = 0;
                     for (int slot = 0; slot < SLIDE_CACHE_SIZE; slot++)
                     {
                         int index = pf_sldcache.cache[slot].index;
                         if (pf_sldcache.cache[slot].hid <= 0 ||
-                            index < MAX(0,center_index - 4) ||
-                            index > center_index + 4)
+                            abs(index - center_index) > radius)
                             continue;
                         unsigned int version = model->art_version(index);
                         unsigned int previous = pf_sldcache.cache[slot].version;
@@ -1559,15 +1667,47 @@ static void thread(void)
                             ((version >> 2) == (previous >> 2) &&
                              (version & 3) <= (previous & 3)))
                             continue;
-                        int old = pf_sldcache.cache[slot].hid;
-                        if (load_and_prepare_surface(index,slot,abs(center_index-index)) &&
-                            old != empty_slide_hid)
-                            buflib_free(&buf_ctx,old);
+                        int prio = slide_priority(index);
+                        if (best_slot < 0 || prio < best_prio)
+                        {
+                            best_slot = slot;
+                            best_prio = prio;
+                        }
+                    }
+                    if (best_slot >= 0)
+                    {
+                        int index = pf_sldcache.cache[best_slot].index;
+                        int old = pf_sldcache.cache[best_slot].hid;
+                        if (load_and_prepare_surface(index, best_slot,
+                                                     abs(center_index - index)))
+                        {
+                            slide_upgraded = true;
+                            exhausted_center = -1;
+                            if (old != empty_slide_hid)
+                                buflib_free(&buf_ctx, old);
+                        }
                     }
                 }
-                bool slide_loaded = load_new_slide();
+                bool slide_loaded = false;
+                if (exhausted_center != center_index ||
+                    exhausted_direction != prefetch_direction ||
+                    exhausted_generation != slide_cache_generation)
+                {
+                    /* A full cache can finish its reflections without
+                     * reopening the same cover after every reflection slice. */
+                    exhausted_center = center_index;
+                    exhausted_direction = prefetch_direction;
+                    exhausted_generation = slide_cache_generation;
+                    slide_loaded = load_new_slide();
+                    if (slide_loaded)
+                        exhausted_center = -1;
+                }
+                /* A bitmap is useful immediately. Give reflections one
+                 * slice between loads, instead of finishing every nearby
+                 * reflection before fetching another cover. */
+                bool reflection_loaded = load_ultra_reflection();
                 buf_ctx_unlock();
-                if (!slide_loaded)
+                if (!slide_upgraded && !slide_loaded && !reflection_loaded)
                     break;
                 yield();
             }
@@ -1779,46 +1919,8 @@ static void initialize_slide_cache(void)
 
     pf_sldcache.free = 0;
     pf_sldcache.used = -1;
-    pf_sldcache.left_idx = -1;
-    pf_sldcache.right_idx = -1;
-    pf_sldcache.center_idx = -1;
 }
 
-
-/*
- * The following functions implement the linked-list-in-array used to manage
- * the LRU cache of slides, and the list of free cache slots.
- */
-
-#define _SEEK_RIGHT_WHILE(start, cond) \
-({ \
-    int ind_, next_ = (start); \
-    int i_ = 0; \
-    do { \
-        ind_ = next_; \
-        next_ = pf_sldcache.cache[ind_].next; \
-        i_++; \
-    } while (next_ != pf_sldcache.used && (cond) && i_ <= SLIDE_CACHE_SIZE); \
-    if (i_ > SLIDE_CACHE_SIZE) \
-    /* TODO: Not supposed to happen */ \
-        ind_ = -1; \
-    ind_; \
-})
-
-#define _SEEK_LEFT_WHILE(start, cond) \
-({ \
-    int ind_, next_ = (start); \
-    int i_ = 0; \
-    do { \
-        ind_ = next_; \
-        next_ = pf_sldcache.cache[ind_].prev; \
-        i_++; \
-    } while (ind_ != pf_sldcache.used && (cond) && i_ <= SLIDE_CACHE_SIZE); \
-    if (i_ > SLIDE_CACHE_SIZE) \
-    /* TODO: Not supposed to happen */ \
-        ind_ = -1; \
-    ind_; \
-})
 
 /**
  Pop the given item from the linked list starting at *head, returning the next
@@ -1885,17 +1987,6 @@ static inline void lla_insert_tail (int *head, int i)
 }
 
 /**
- Insert the item at index i before the one at index p.
-*/
-static inline void lla_insert_after(int i, int p)
-{
-    if ((unsigned)i >= SLIDE_CACHE_SIZE || (unsigned)p >= SLIDE_CACHE_SIZE) return;
-    p = pf_sldcache.cache[p].next;
-    lla_insert(i, p);
-}
-
-
-/**
  Insert the item at index i before the one at index p in the list starting at
  *head
 */
@@ -1920,14 +2011,29 @@ static inline void free_slide(int i)
     pf_sldcache.cache[i].index = -1;
     lla_pop_item(&pf_sldcache.used, i);
     lla_insert_tail(&pf_sldcache.free, i);
-    if (pf_sldcache.used == -1)
-    {
-        pf_sldcache.right_idx = -1;
-        pf_sldcache.left_idx = -1;
-        pf_sldcache.center_idx = -1;
-    }
 }
 
+
+/* Keep the nearest two covers on either side equally important. Beyond
+ * those, give upcoming covers four more slots of look-ahead. */
+static int slide_priority(int index)
+{
+    int offset = index - center_index;
+    int distance = abs(offset);
+    if (offset * prefetch_direction < 0 && distance > 2)
+        distance += 4;
+    return distance;
+}
+
+static void note_prefetch_direction(int delta)
+{
+    int direction = delta < 0 ? -1 : 1;
+    if (prefetch_direction != direction)
+    {
+        prefetch_direction = direction;
+        wake_pf_thread();
+    }
+}
 
 /**
  Free one slide ranked above the given priority. If no such slide can be found,
@@ -1943,9 +2049,9 @@ static bool free_slide_prio(int prio)
     int r = pf_sldcache.cache[pf_sldcache.used].prev;
 
     int prio_l = pf_sldcache.cache[l].index < center_index ?
-           center_index - pf_sldcache.cache[l].index : 0;
+           slide_priority(pf_sldcache.cache[l].index) : 0;
     int prio_r = pf_sldcache.cache[r].index > center_index ?
-           pf_sldcache.cache[r].index - center_index : 0;
+           slide_priority(pf_sldcache.cache[r].index) : 0;
     if (prio_l > prio_r)
     {
         i = l;
@@ -1956,10 +2062,6 @@ static bool free_slide_prio(int prio)
     }
     if (prio_max > prio)
     {
-        if (i == pf_sldcache.left_idx)
-            pf_sldcache.left_idx = pf_sldcache.cache[i].next;
-        if (i == pf_sldcache.right_idx)
-            pf_sldcache.right_idx = pf_sldcache.cache[i].prev;
         free_slide(i);
         return true;
     } else
@@ -1993,6 +2095,64 @@ static void free_all_slide_prio(int prio)
 }
 
 
+struct reflection_state {
+    pix_t background;
+    uint16_t rows;
+};
+
+/* Up to half the bitmap's pixels, plus two texels for sampler rounding. */
+static size_t reflection_pixels(size_t pixels)
+{
+    return pixels / 2 + 2;
+}
+
+static size_t reflection_bytes(size_t pixels)
+{
+    return pf_stock ? reflection_pixels(pixels) * sizeof(pix_t) +
+                      sizeof(struct reflection_state) : 0;
+}
+
+/* The reflection follows the slide's pixels: reflection_rows() texels for
+ * each column of its centred square. */
+static inline pix_t *reflection_storage(const struct dim *bmp)
+{
+    return (pix_t *)(bmp + 1) + bmp->width * bmp->height;
+}
+
+static inline struct reflection_state *reflection_state(const struct dim *bmp)
+{
+    return (struct reflection_state *)(reflection_storage(bmp) +
+                                reflection_pixels(bmp->width * bmp->height));
+}
+
+static inline const pix_t *slide_reflection(const struct dim *bmp)
+{
+    if (!pf_stock || reflection_state(bmp)->rows !=
+                     reflection_rows(MIN(bmp->width, bmp->height)))
+        return NULL;
+    return reflection_storage(bmp);
+}
+
+static const pix_t *reflection_source(const struct dim *bmp, int size)
+{
+    return (const pix_t *)(bmp + 1) +
+        (bmp->width - size) / 2 * bmp->height + (bmp->height - size) / 2;
+}
+
+static void prepare_reflection(struct dim *bmp)
+{
+    if (!pf_stock)
+        return;
+    struct reflection_state *state = reflection_state(bmp);
+    *state = (struct reflection_state){ .background = pf_bg_color };
+    if (ultra_flow_on)
+        return;
+    int size = MIN(bmp->width, bmp->height);
+    reflection_build(reflection_storage(bmp), reflection_source(bmp, size),
+                     size, bmp->height, state->background);
+    state->rows = reflection_rows(size);
+}
+
 /* Read a pfraw image into the slide cache; a buflib handle, or -1.
  *
  * Only the placeholder comes through here, and both callers assign the result
@@ -2024,7 +2184,8 @@ static int read_pfraw(char* filename, int prio)
     }
 
     int size =  sizeof(int) + sizeof(struct dim) +
-                sizeof(pix_t) * bmph.width * bmph.height;
+                sizeof(pix_t) * bmph.width * bmph.height +
+                reflection_bytes(bmph.width * bmph.height);
 
     int hid;
     do {
@@ -2056,6 +2217,7 @@ static int read_pfraw(char* filename, int prio)
     }
 
     close( fh );
+    prepare_reflection(bm);
     return hid;
 }
 
@@ -2198,13 +2360,12 @@ static struct dim *read_aat(int fh, ssize_t len, char *block)
  */
 static inline bool load_and_prepare_surface(const int slide_index,
                                             const int cache_index,
-                                            const int prio)
+                                            int prio)
 {
     if ((unsigned)cache_index >= SLIDE_CACHE_SIZE || slide_index < 0)
         return false;
     unsigned int generation = slide_cache_generation;
-    int center = center_index;
-    unsigned int version = model->art_version ? model->art_version(slide_index) : 0;
+    unsigned int version = 0;
     unsigned int hash = model->read_art ? 0 : model->art_key(slide_index);
 
     /* The new surface stays private until its pixels are ready.
@@ -2216,10 +2377,11 @@ static inline bool load_and_prepare_surface(const int slide_index,
     int fh = -1;
     if (model->read_art)
     {
-        if (model->read_art(slide_index, &bitmap))
+        if (model->read_art(slide_index, &bitmap, &version))
         {
             len = sizeof(pix_t) * bitmap.width * bitmap.height;
-            allocation = sizeof(int) + sizeof(struct dim) + len;
+            allocation = sizeof(int) + sizeof(struct dim) + len +
+                         reflection_bytes(bitmap.width * bitmap.height);
         }
     }
     else if (hash && pf_cover_size_idx >= 0)
@@ -2235,12 +2397,17 @@ static inline bool load_and_prepare_surface(const int slide_index,
             if (len > most)
                 len = most;
             if (len > header)
-                allocation = sizeof(int) + PF_READ_SLACK + len;
+                allocation = sizeof(int) + PF_READ_SLACK + len +
+                             reflection_bytes((len - header) / sizeof(pix_t));
         }
     }
 
     buf_ctx_lock();
-    bool current = generation == slide_cache_generation && center == center_index;
+    bool current = generation == slide_cache_generation;
+    /* The wheel may move while open() waits for storage. Keep useful reads
+     * and rank their allocation against the new centre. */
+    if (!model->external)
+        prio = slide_priority(slide_index);
     int hid = empty_slide_hid;
     char *block = NULL;
     if (current && allocation)
@@ -2267,8 +2434,11 @@ static inline bool load_and_prepare_surface(const int slide_index,
             memcpy(bm + 1, bitmap.data, len);
         }
         if (bm)
+        {
             img_filter_apply_banded((pix_t *)(bm + 1), bm->height,
                                     bm->width, carousel_filter());
+            prepare_reflection(bm);
+        }
     }
     if (fh >= 0)
         close(fh);
@@ -2302,148 +2472,76 @@ static inline bool load_and_prepare_surface(const int slide_index,
 }
 
 
-/**
- Load the "next" slide that we can load, freeing old slides if needed, provided
- that they are further from center_index than the current slide
-*/
+/* The used list is sorted. Find the first slide at or after the index. */
+static int slide_at_or_after(int index)
+{
+    int first = pf_sldcache.used;
+    if (first < 0)
+        return -1;
+
+    int slot = first;
+    do {
+        if (pf_sldcache.cache[slot].index >= index)
+            return slot;
+        slot = pf_sldcache.cache[slot].next;
+    } while (slot != first);
+    return -1;
+}
+
 bool load_new_slide(void)
 {
     if (wants_to_quit)
         return false;
 
-    int i = -1;
-
-    if (pf_sldcache.center_idx != -1)
+    int index = center_index;
+    int center_slot = slide_at_or_after(index);
+    if (center_slot >= 0 && pf_sldcache.cache[center_slot].index == index)
     {
-        int next, prev;
-        if (pf_sldcache.cache[pf_sldcache.center_idx].index != center_index)
+        int left = index, right = index;
+        int slot = center_slot;
+        while (slot != pf_sldcache.used)
         {
-            if (pf_sldcache.cache[pf_sldcache.center_idx].index < center_index)
-            {
-                pf_sldcache.center_idx = _SEEK_RIGHT_WHILE(pf_sldcache.center_idx,
-                                pf_sldcache.cache[next_].index <= center_index);
-                if (pf_sldcache.center_idx == -1)
-                    goto fatal_fail;
-
-                prev = pf_sldcache.center_idx;
-                next = pf_sldcache.cache[pf_sldcache.center_idx].next;
-            }
-            else
-            {
-                pf_sldcache.center_idx = _SEEK_LEFT_WHILE(pf_sldcache.center_idx,
-                                pf_sldcache.cache[next_].index >= center_index);
-                if (pf_sldcache.center_idx == -1)
-                    goto fatal_fail;
-
-                next = pf_sldcache.center_idx;
-                prev = pf_sldcache.cache[pf_sldcache.center_idx].prev;
-            }
-            if (pf_sldcache.cache[pf_sldcache.center_idx].index != center_index)
-            {
-                if (pf_sldcache.free == -1)
-                    free_slide_prio(0);
-
-                i = lla_pop_head(&pf_sldcache.free);
-                if (!load_and_prepare_surface(center_index, i, 0))
-                    goto fail_and_refree;
-
-                if (pf_sldcache.cache[next].index == -1)
-                {
-                    if (pf_sldcache.cache[prev].index == -1)
-                        goto insert_first_slide;
-                    else
-                        next = pf_sldcache.cache[prev].next;
-                }
-                lla_insert(i, next);
-                if (pf_sldcache.cache[i].index < pf_sldcache.cache[pf_sldcache.used].index)
-                    pf_sldcache.used = i;
-
-                pf_sldcache.center_idx = i;
-                pf_sldcache.left_idx = i;
-                pf_sldcache.right_idx = i;
-                return true;
-            }
+            slot = pf_sldcache.cache[slot].prev;
+            if (pf_sldcache.cache[slot].index != left - 1)
+                break;
+            left--;
         }
-        int left, center, right;
-        left = pf_sldcache.cache[pf_sldcache.left_idx].index;
-        center = pf_sldcache.cache[pf_sldcache.center_idx].index;
-        right = pf_sldcache.cache[pf_sldcache.right_idx].index;
-
-        if (left > center)
-            pf_sldcache.left_idx = pf_sldcache.center_idx;
-        if (right < center)
-            pf_sldcache.right_idx = pf_sldcache.center_idx;
-
-        pf_sldcache.left_idx = _SEEK_LEFT_WHILE(pf_sldcache.left_idx,
-            pf_sldcache.cache[ind_].index - 1 == pf_sldcache.cache[next_].index);
-
-        pf_sldcache.right_idx = _SEEK_RIGHT_WHILE(pf_sldcache.right_idx,
-            pf_sldcache.cache[ind_].index + 1 == pf_sldcache.cache[next_].index);
-        if (pf_sldcache.right_idx == -1 || pf_sldcache.left_idx == -1)
-            goto fatal_fail;
-
-
-        /* update indices */
-        left = pf_sldcache.cache[pf_sldcache.left_idx].index;
-        center = pf_sldcache.cache[pf_sldcache.center_idx].index;
-        right = pf_sldcache.cache[pf_sldcache.right_idx].index;
-
-        int prio_l = center - left + 1;
-        int prio_r = right - center + 1;
-        if ((prio_l < prio_r
-             || right >= number_of_slides - 1) && left > 0)
+        slot = pf_sldcache.cache[center_slot].next;
+        while (slot != pf_sldcache.used &&
+               pf_sldcache.cache[slot].index == right + 1)
         {
-            if (pf_sldcache.free == -1 && !free_slide_prio(prio_l))
-            {
-                return false;
-            }
-
-            i = lla_pop_head(&pf_sldcache.free);
-            if (load_and_prepare_surface(left - 1, i, prio_l))
-            {
-                lla_insert_before(&pf_sldcache.used, i, pf_sldcache.left_idx);
-                pf_sldcache.left_idx = i;
-                return true;
-            }
-        } else if(right < number_of_slides - 1)
-        {
-            if (pf_sldcache.free == -1 && !free_slide_prio(prio_r))
-            {
-                return false;
-            }
-
-            i = lla_pop_head(&pf_sldcache.free);
-            if (load_and_prepare_surface(right + 1, i, prio_r))
-            {
-                lla_insert_after(i, pf_sldcache.right_idx);
-                pf_sldcache.right_idx = i;
-                return true;
-            }
+            slot = pf_sldcache.cache[slot].next;
+            right++;
         }
-    } else {
-        i = lla_pop_head(&pf_sldcache.free);
-        if (load_and_prepare_surface(center_index, i, 0))
-        {
-insert_first_slide:
-            pf_sldcache.cache[i].next = i;
-            pf_sldcache.cache[i].prev = i;
-            pf_sldcache.center_idx = i;
-            pf_sldcache.left_idx = i;
-            pf_sldcache.right_idx = i;
-            pf_sldcache.used = i;
-            return true;
-        }
+
+        if (left > 0 && (right == number_of_slides - 1 ||
+                         slide_priority(left - 1) < slide_priority(right + 1)))
+            index = left - 1;
+        else if (right < number_of_slides - 1)
+            index = right + 1;
+        else
+            return false;
     }
-fail_and_refree:
-    if (i != -1)
+
+    int prio = slide_priority(index);
+    if (pf_sldcache.free == -1 && !free_slide_prio(prio))
+        return false;
+
+    int slot = lla_pop_head(&pf_sldcache.free);
+    if (!load_and_prepare_surface(index, slot, prio))
     {
-        lla_insert_tail(&pf_sldcache.free, i);
+        lla_insert_tail(&pf_sldcache.free, slot);
+        return false;
     }
-    return false;
-fatal_fail:
-    free_all_slide_prio(0);
-    initialize_slide_cache();
-    return false;
+
+    /* I/O can yield. Find the insertion point after allocation, which may
+     * have evicted neighbours based on the centre's new position. */
+    int next = slide_at_or_after(index);
+    if (next < 0)
+        lla_insert_tail(&pf_sldcache.used, slot);
+    else
+        lla_insert_before(&pf_sldcache.used, slot, next);
+    return true;
 }
 
 
@@ -2465,6 +2563,49 @@ static inline struct dim *get_slide(const int hid)
     char *block = buflib_get_data(&buf_ctx, hid);
 
     return (struct dim *)(block + *(int *)block);
+}
+
+/* Start at the centre and build only the nearby textures. The cache lock
+ * covers one small slice, so the renderer can use the bitmap between slices
+ * and the loader can service USB, exit and centre changes. */
+static bool load_ultra_reflection(void)
+{
+    if (!pf_stock || !ultra_flow_on || pf_hold_reflections || flat_view())
+        return false;
+
+    struct dim *bmp = get_slide(empty_slide_hid);
+    if (bmp && slide_reflection(bmp))
+        bmp = NULL;
+    int nearest = ALBUM_COVERS_NUM_SLIDES + 1;
+    for (int i = 0; i < SLIDE_CACHE_SIZE; i++)
+    {
+        struct slide_cache *slot = &pf_sldcache.cache[i];
+        if (slot->index < 0 || slot->hid <= 0)
+            continue;
+        int distance = abs(slot->index - center_index);
+        if (distance >= nearest)
+            continue;
+        struct dim *candidate = get_slide(slot->hid);
+        if (!slide_reflection(candidate))
+        {
+            nearest = distance;
+            bmp = candidate;
+        }
+    }
+    if (!bmp)
+        return false;
+
+    struct reflection_state *state = reflection_state(bmp);
+    int size = MIN(bmp->width, bmp->height);
+    int rows = reflection_rows(size);
+    int end = MIN(rows, state->rows + 8);
+    ultra_reflection_build_rows(reflection_storage(bmp),
+                                reflection_source(bmp, size), size, bmp->height,
+                                state->background, state->rows, end);
+    state->rows = end;
+    if (end == rows)
+        pf_slides_loaded++;
+    return true;
 }
 
 
@@ -2515,6 +2656,34 @@ static inline struct dim *surface(struct slide_data *slide)
 static bool flat_view(void)
 {
     return global_settings.album_covers_view_mode == CAROUSEL_VIEW_FLAT;
+}
+
+/* Reflections, the caption's place and the steady half rate belong to the
+ * 3D view; the flat view under the stock look keeps only the status bar. */
+static bool stock_look(void)
+{
+    return pf_stock && !flat_view();
+}
+
+/* The stock look presents every second refresh and stays there: its frame
+ * with reflections does not fit one refresh, and changing rate in the
+ * middle of a motion shows as a stumble. */
+static uint32_t flow_pace_next(struct ui_pace *pace, uint32_t start)
+{
+    pace->half_rate = stock_look();
+    if (pace->half_rate)
+        pace->recover_full_rate = false;
+    return ui_pace_next(pace, start);
+}
+
+/* Moves a stock-look motion's clock that began at `*start` on to the
+ * refresh now under way, and returns by how much: the motion then resumes
+ * from the pose it last showed, however long the work since took. */
+static uint32_t stock_rebase(uint32_t *start)
+{
+    uint32_t edge = ui_clock_start(), late = edge - *start;
+    *start = edge;
+    return late;
 }
 
 /* The alpha a cover sitting on a pile is drawn at, the setting being how far
@@ -2613,6 +2782,12 @@ static void flat_note_scroll(void)
     uint32_t now = motion_clock();
     int gap = motion_elapsed(now, pf_flat_last_input);
 
+    if (flat_key_origin >= 0)
+    {
+        flat_key_origin = -1;
+        anim_clock = now;
+        anim_sampled_frame = 0;
+    }
     pf_flat_last_input = now;
     if (gap >= full)
         pf_flat_interval = full;    /* a fresh gesture: forget the old pace */
@@ -2624,6 +2799,7 @@ static void flat_note_scroll(void)
 static uint32_t *flow_stages;
 struct flow_card {
     int id;
+    int fog;    /* Ultra's depth light, Q8 */
     bool linear;
     struct stock_edge edge[2];
 };
@@ -2647,6 +2823,8 @@ static void coverflow_place(uint32_t now)
     {
         flow_cards[i].id = flow_visible[i].album;
         flow_cards[i].linear = flow_visible[i].linear;
+        flow_cards[i].fog = ultra_flow_on ? ultra_flow_fog(&flow_row,
+            flow_visible[i].album, now, flow_visible[i].pose.x) : 0;
         stock_project(flow_visible[i].pose, flow_cards[i].edge);
     }
     if (flow_stages)
@@ -2656,6 +2834,7 @@ static void coverflow_place(uint32_t now)
 static void coverflow_idle(void)
 {
     flow_pace.recover_full_rate = true;
+    flow_pace.recover_sync = true;
     center_slide.slide_index = center_index;
     uint32_t now = USEC_TIMER;
     stock_init(&flow_row, number_of_slides, center_index, now, false);
@@ -2716,6 +2895,10 @@ static void reset_slides(void)
 /* Clear rows between the nominal cover and the caption's first line box. */
 #define PF_CAPTION_GAP    4
 
+/* The stock caption: baselines at rows 204 and 222 under the reflection. */
+#define STOCK_CAPTION_BASELINE 204
+#define STOCK_CAPTION_PITCH    18
+
 /* Second line's offset from the first line's box top: 17/12 of the caption
  * font's ascent, so 17 rows for a 12-row ascent against stock's measured 17.5.
  *
@@ -2727,6 +2910,8 @@ static void reset_slides(void)
  * name still clears the line below. */
 static int caption_line2(void)
 {
+    if (stock_look())
+        return STOCK_CAPTION_PITCH;
     return font_get(carousel_caption_font(true))->ascent * 17 / 12;
 }
 
@@ -2747,8 +2932,12 @@ void carousel_caption_layout(bool two_lines, struct pf_caption *out)
     art_top += pf_draw_y_shift;
 
     /* The 3D view keeps the caption at its fixed screen position. */
-    if (!flat_view())
-        out->y1 = pf_draw_y_shift ? MAX(0, 31 - caption_block(two_lines)) : 175;
+    if (stock_look() && !pf_draw_y_shift)
+        out->y1 = STOCK_CAPTION_BASELINE -
+                  font_get(carousel_caption_font(true))->ascent;
+    else if (!flat_view())
+        out->y1 = pf_draw_y_shift ?
+                  MAX(pf_chrome_h, 31 - caption_block(two_lines)) : 175;
     else if (pf_draw_y_shift)    /* caption above the covers */
         out->y1 = MAX(0, art_top - PF_CAPTION_GAP - caption_block(two_lines));
     else
@@ -2825,6 +3014,11 @@ static void pf_clear_rect(int x, int y, int w, int h)
     static struct viewport band_vp;
     struct viewport *saved;
 
+    if (y < pf_chrome_h)
+    {
+        h -= pf_chrome_h - y;
+        y = pf_chrome_h;
+    }
     if (h <= 0 || w <= 0)
         return;
 
@@ -3088,6 +3282,32 @@ static inline void cover_half(struct pf_col *col, struct pf_extent span,
 
 #define LCDADDR(x, y) (&buffer[(y)*BUFFER_WIDTH + (x)])
 
+static bool art_frame_fallback, art_frame_black;
+
+static unsigned cover_art_version(const struct slide_data *slide)
+{
+    int slot = slide->cached_slot;
+    return (unsigned)slot < SLIDE_CACHE_SIZE &&
+           pf_sldcache.cache[slot].index == slide->slide_index ?
+           pf_sldcache.cache[slot].version : 0;
+}
+
+static void observe_cover(const struct slide_data *slide, const struct dim *bmp)
+{
+    if (!model->external)
+        return;
+    unsigned version = cover_art_version(slide);
+    unsigned quality = bmp == get_slide(empty_slide_hid) ? 0 : version & 3;
+    unsigned pixel = ((const pix_t *)(bmp + 1))[0];
+    art_frame_fallback |= quality < 2;
+    art_frame_black |= quality < 2 && !pixel;
+    if (quality >= 2)
+        panel_perf_art_drawn(version, quality);
+#ifdef SIMULATOR
+    sim_cider_visible(slide->slide_index, quality, pixel);
+#endif
+}
+
 /* Flat cards translate at their native bitmap size. */
 static void render_slide(struct slide_data *slide, int alpha)
 {
@@ -3102,6 +3322,8 @@ static void render_slide(struct slide_data *slide, int alpha)
     int rows = MIN(top + bmp->height, pf_half_height + pf_lower_half) - y;
     if (rows <= 0)
         return;
+    if (left < LCD_WIDTH && left + bmp->width > 0)
+        observe_cover(slide, bmp);
     struct pf_fade fade;
     fade_prepare(&fade, alpha);
     for (int x = MAX(0, left); x < MIN(LCD_WIDTH, left + bmp->width); x++)
@@ -3207,6 +3429,7 @@ void set_current_slide(const int slide_index)
 {
     buf_ctx_lock();
     int old_center_index = center_index;
+    flat_key_origin = -1;
     pf_state = pf_idle;
     step = 0;
     unsigned scale = ui_theme_duration(UI_THEME_MOTION_ONE);
@@ -3305,6 +3528,7 @@ void carousel_reload(int (*compare)(const void *, const void *))
  */
 static void start_animation(void)
 {
+    flat_key_origin = -1;
     if (!pf_motion_scale)
     {
         set_current_slide(target);
@@ -3337,13 +3561,48 @@ static void reverse_animation(int direction)
 static void flow_click(int direction)
 {
     int to = fbound(0, target + direction, number_of_slides - 1);
-    if (to == target || flow_row.phase == STOCK_LEAVE)
+    if (to == target || flow_row.phase == STOCK_LEAVE ||
+        flow_row.phase == STOCK_ULTRA_LEAVE)
         return;
+    note_prefetch_direction(to - target);
     if (pf_state == pf_scrolling)
         stock_scroll(&flow_row, to - target, USEC_TIMER);
     target = to;
     if (pf_state != pf_scrolling)
         start_animation();
+}
+
+/* A physical step uses the stock time and ease in either cover layout. */
+static void cover_key_step(int direction)
+{
+    pf_random_spinning = false;
+    if (!flat_view())
+    {
+        flow_click(direction);
+        return;
+    }
+
+    int to = fbound(0, target + direction, number_of_slides - 1);
+    if (to == target)
+        return;
+    note_prefetch_direction(direction);
+    target = to;
+    if (!pf_motion_scale || slide_frame == (to << 16))
+    {
+        set_current_slide(to);
+        return;
+    }
+
+    bool idle = pf_state != pf_scrolling;
+    pf_state = pf_scrolling;
+    flat_key_origin = slide_frame;
+    step = (to << 16) > slide_frame ? 1 : -1;
+    if (idle)
+        anim_pose_step = step;
+    anim_clock = ui_clock_start();
+    anim_sampled_frame = 0;
+    anim_frac = 0;
+    pf_flat_snap = false;
 }
 
 /* The wheel posts physical detents in bits 24..30 and velocity below them.
@@ -3365,6 +3624,7 @@ static void show_previous_slide(void)
         flow_click(-flow_wheel_steps());
         return;
     }
+    note_prefetch_direction(-1);
     flat_note_scroll();
     if (step == 0) {
         if (center_index > 0) {
@@ -3385,6 +3645,7 @@ static void show_next_slide(void)
         flow_click(flow_wheel_steps());
         return;
     }
+    note_prefetch_direction(1);
     flat_note_scroll();
     if (step == 0) {
         if (center_index < number_of_slides - 1) {
@@ -3468,11 +3729,14 @@ static void flat_render(bool center)
 {
     struct slide_data *pile_near, *pile_next, *arriving;
 
+    art_frame_fallback = art_frame_black = false;
     if (!pf_flat_moving) {
         flat_draw(&left_slides[0]);
         flat_draw(&right_slides[0]);
         if (center)
             flat_draw(&center_slide);   /* overlaps both, so it goes last */
+        if (model->external)
+            panel_perf_art_frame(art_frame_fallback, art_frame_black);
         return;
     }
 
@@ -3489,15 +3753,49 @@ static void flat_render(bool center)
         flat_draw(arriving);
         flat_draw(&center_slide);
     }
+    if (model->external)
+        panel_perf_art_frame(art_frame_fallback, art_frame_black);
 }
 
 /* stock_sample emits outer covers first and the front cover last. */
+struct flow_seams
+{
+    int first, last;
+    int top, top_step, bottom, bottom_step; /* Q16, biased by half a row */
+};
+
+/* The stock postpass follows the visible edge of each settled wall, from
+ * its first to its last screen column. The lower line is the artwork /
+ * reflection seam. Each line visits only one pixel per column. */
+#define FLOW_SEAM_Q16(y) ((y) * 65536 / 100)
+#define FLOW_SEAM(x0, x1, t0, t1, b0, b1) \
+    {x0, x1, FLOW_SEAM_Q16(t0) + 32768, \
+     (FLOW_SEAM_Q16(t1) - FLOW_SEAM_Q16(t0)) / ((x1) - (x0)), \
+     FLOW_SEAM_Q16(b0) + 32768, \
+     (FLOW_SEAM_Q16(b1) - FLOW_SEAM_Q16(b0)) / ((x1) - (x0))}
+static const struct flow_seams flow_stock_seams[] = {
+    FLOW_SEAM(  0,  27, 5135, 3745, 16005, 16830),
+    FLOW_SEAM( 28,  55, 3730, 5435, 16835, 15830),
+    FLOW_SEAM( 56,  95, 3730, 6830, 16845, 14995),
+    FLOW_SEAM(224, 263, 6830, 3730, 14995, 16845),
+    FLOW_SEAM(264, 291, 5435, 3730, 15830, 16835),
+    FLOW_SEAM(292, 319, 5135, 3745, 16005, 16830),
+};
+#undef FLOW_SEAM
+#undef FLOW_SEAM_Q16
+
 struct flow_face
 {
     const pix_t *pixels;
+    /* The reflection continues each column below the cover: `rows` texels
+     * a column, or none. */
+    const pix_t *refl;
+    int rows;
     int stride, size, crop;
     int first, end, t0, dt, start_height;
-    bool linear;
+    bool linear, stock_side;
+    int fog;    /* Ultra's depth light, Q8 */
+    const struct flow_seams *seams;
     int top, top_delta, end_height; /* Q16 projected edge coordinates */
 };
 
@@ -3508,19 +3806,21 @@ struct flow_column
 };
 
 static struct flow_column flow_columns[LCD_WIDTH];
+
+/* A column's rows from its top, including the reflection. For an odd-sized
+ * crop the reflection's texture drops the last half texel. */
+static inline int flow_extent(const struct flow_face *face, int height)
+{
+    if (!face->rows)
+        return height;
+    int extra = height / 2;
+    if (face->size & 1)
+        extra -= height / (2 * face->size);
+    return height + extra;
+}
 static int16_t flow_top[LCD_WIDTH], flow_end[LCD_WIDTH];
 static struct flow_face flow_faces[STOCK_MAX_VISIBLE];
 static struct slide_data flow_surfaces[STOCK_MAX_VISIBLE];
-
-static int flow_clip_top(void)
-{
-    return pf_draw_y_shift && pf_text_h ? pf_text_y + pf_text_h : 0;
-}
-
-static int flow_clip_end(void)
-{
-    return !pf_draw_y_shift && pf_text_h ? pf_text_y : pf_height;
-}
 
 /* For d normalized to [2^31,2^32), m approximates 2^62/d. Bin midpoints
  * seed two fixed-point Newton iterations. Callers correct the final quotient
@@ -3573,7 +3873,8 @@ static inline uint32_t flow_quotient(uint32_t low, uint32_t width, uint32_t q)
     return q;
 }
 
-static void flow_cover_columns(const struct flow_card *card, int slot, int spread)
+static void flow_cover_columns(const struct flow_card *card, int slot,
+                               int spread, bool stock)
 {
     struct flow_face *face = &flow_faces[slot];
     face->end = 0;
@@ -3599,6 +3900,7 @@ static void flow_cover_columns(const struct flow_card *card, int slot, int sprea
     const struct dim *bmp = surface(slide);
     if (!bmp)
         return;
+    observe_cover(slide, bmp);
     /* Interpolate in Q30: a rounded Q16 step accumulates enough error
      * across a face to exchange nearly coincident depth samples. */
     int offset = MAX(0, MIN(width, (first << 16) + 32768 - left));
@@ -3615,10 +3917,21 @@ static void flow_cover_columns(const struct flow_card *card, int slot, int sprea
     int h0 = card->edge[0].bottom - card->edge[0].top;
     int h1 = card->edge[1].bottom - card->edge[1].top;
     int size = MIN(bmp->width, bmp->height);
+    const pix_t *refl = stock ? slide_reflection(bmp) : NULL;
+    int rel = card->id - flow_row.selected;
+    bool stock_side = stock && (rel != 0 ||
+                                card->edge[0].depth != card->edge[1].depth);
+    const struct flow_seams *seams = NULL;
+    if (stock_side && rel && card->linear && !spread &&
+        (flow_row.phase == STOCK_REST || flow_row.phase == STOCK_SCROLL) &&
+        rel >= -3 && rel <= 3)
+        seams = &flow_stock_seams[rel < 0 ? rel + 3 : rel + 2];
     *face = (struct flow_face) {
         .pixels = (const pix_t *)(bmp+1) + (bmp->height-size)/2,
+        .refl = refl, .rows = refl ? reflection_rows(size) : 0,
         .stride = bmp->height, .size = size, .crop = (bmp->width-size)/2,
-        .linear = card->linear, .top = card->edge[0].top,
+        .linear = card->linear, .fog = card->fog,
+        .stock_side = stock_side, .seams = seams, .top = card->edge[0].top,
         .top_delta = card->edge[1].top - card->edge[0].top,
         .start_height = h0, .end_height = h1, .first = first, .end = end
     };
@@ -3627,6 +3940,7 @@ static void flow_cover_columns(const struct flow_card *card, int slot, int sprea
         t = (1 << 30) - t;
         dt = -dt;
     }
+    const bool depth_test = flow_row.phase == STOCK_SCROLL || flow_row.phase == STOCK_REST;
     face->t0 = t;
     face->dt = dt;
     for (int x = first; x < end; x++, t = (uint32_t)t + dt)
@@ -3634,10 +3948,18 @@ static void flow_cover_columns(const struct flow_card *card, int slot, int sprea
         int h = h0 + ((int64_t)(h1 - h0) * t >> 30);
         int y0 = face->top + ((int64_t)face->top_delta * t >> 30);
         struct flow_column *col = &flow_columns[x];
-        if (col->height)
+        /* At rest and while scrolling, projected height gives reciprocal
+         * depth on this ray. Intersecting faces can exchange order mid-span. */
+        if (depth_test)
+        {
+            if (h < col->height)
+                continue;
+        }
+        else if (col->height)
         {
             flow_top[x] = MIN(flow_top[x], col->y0 >> 16);
-            flow_end[x] = MAX(flow_end[x], (col->y0 + col->height + 65535) >> 16);
+            flow_end[x] = MAX(flow_end[x],
+                (col->y0 + flow_extent(col->face, col->height) + 65535) >> 16);
         }
         col->y0 = y0;
         col->height = h;
@@ -3646,11 +3968,24 @@ static void flow_cover_columns(const struct flow_card *card, int slot, int sprea
     }
 }
 
+/* y1 ends the column's extent; refl is its reflection column, if any. */
 struct flow_sample
 {
-    const pix_t *src;
-    int size, y0, y1, first, last, dy, p, x_weight;
+    const pix_t *src, *refl;
+    int size, rows, y0, y1, first, last, dy, p, x_weight;
 };
+
+/* Side walls use pixel-centre inclusion. The line pass supplies their
+ * antialiasing once the walls have settled. */
+static inline int flow_first_row(const struct flow_face *face, int y)
+{
+    return (y + (face->stock_side ? 32767 : 65535)) >> 16;
+}
+
+static inline int flow_last_row(const struct flow_face *face, int y)
+{
+    return (y + (face->stock_side ? 32767 : 0)) >> 16;
+}
 
 static void flow_sample_column(const struct flow_column *col, int top, int end,
                                struct flow_sample *sample)
@@ -3685,78 +4020,150 @@ static void flow_sample_column(const struct flow_column *col, int top, int end,
         x_weight = coord & 31;
     }
     const pix_t *src = face->pixels + (face->crop + u) * face->stride;
-    int y0 = col->y0, y1 = y0 + col->height;
-    int first = MAX(top, (y0 + 65535) >> 16);
-    int last = MIN(end, y1 >> 16);
+    const pix_t *refl = face->rows ? face->refl + u * face->rows : NULL;
+    int y0 = col->y0, y1 = y0 + flow_extent(face, col->height);
+    int first = MAX(top, flow_first_row(face, y0));
+    int last = MIN(end, flow_last_row(face, y1));
     uint32_t d_num = (uint32_t)size << 20;
     int dy = ((uint64_t)d_num * rec.m) >> (62-rec.norm);
     int32_t d_rem = d_num - dy*rows;
     dy += (d_rem >= (int32_t)rows) - (d_rem < 0);
     int p = ((int64_t)((first << 16) + 32768 - y0) * dy) >> 16;
-    *sample = (struct flow_sample){ src, size, y0, y1, first, last, dy, p, x_weight };
-}
-
-/* Separate RGB565 into lanes with five spare bits for interpolation. */
-#define FLOW_COLOR_LANES 0x07e0f81fu
-
-static inline uint32_t flow_lanes(uint32_t color)
-{
-    return (color | (color << 16)) & FLOW_COLOR_LANES;
+    *sample = (struct flow_sample){ src, refl, size, face->rows, y0, y1, first,
+                                    last, dy, p, x_weight };
 }
 
 static inline uint32_t flow_mix(uint32_t a, uint32_t b, unsigned weight)
 {
-    return (a + (((b - a) * weight) >> 5)) & FLOW_COLOR_LANES;
+    return (a + (((b - a) * weight) >> 5)) & STOCK_COLOR_LANES;
 }
 
-static __attribute__((noinline, optimize("O3"))) void flow_draw_linear(const struct flow_sample *sample, int src_stride,
-                             pix_t *dst, int dst_stride, const struct pf_fade *ink)
+static inline void flow_linear_texels(uint32_t *at, const pix_t *src,
+                                      int stride, int rows, int weight)
 {
-    /* Pad the endpoints to clamp the bilinear footprint to the square crop. */
-    static uint32_t texels[DISPLAY_HEIGHT + 2];
-    uint32_t *at = texels + 1;
-    const pix_t *src = sample->src;
-    int size = sample->size, weight = sample->x_weight;
     if (weight)
-        for (int j = 0; j < size; j++)
-            at[j] = flow_mix(flow_lanes(src[j]), flow_lanes(src[j + src_stride]), weight);
+        for (int j = 0; j < rows; j++)
+            at[j] = flow_mix(stock_color_lanes(src[j]),
+                             stock_color_lanes(src[j + stride]), weight);
     else
-        for (int j = 0; j < size; j++)
-            at[j] = flow_lanes(src[j]);
+        for (int j = 0; j < rows; j++)
+            at[j] = stock_color_lanes(src[j]);
+}
+
+static inline void flow_linear_run(uint32_t *at, int rows, pix_t *dst,
+                                   int stride, int n, int p, int dy,
+                                   const struct pf_fade *ink,
+                                   const struct ultra_lit *lit)
+{
+    /* Clamp the bilinear footprint at both ends of this texture. */
     at[-1] = at[0];
-    at[size] = at[size - 1];
-    int p = sample->p - PFREAL_HALF;
-    for (int y = sample->first; y < sample->last; y++, dst += dst_stride, p += sample->dy)
+    at[rows] = at[rows - 1];
+    p -= PFREAL_HALF;
+    for (int i = 0; i < n; i++, dst += stride, p += dy)
     {
         int j = p >> PFREAL_SHIFT;
         unsigned v = (p >> (PFREAL_SHIFT - 5)) & 31;
         uint32_t c = flow_mix(at[j], at[j + 1], v);
+        if (lit)
+            c = ultra_lit_lanes(c, lit);
         pix_t color = c | (c >> 16);
         *dst = ink ? fade_color(color, ink->a, ink->rb, ink->g) : color;
     }
 }
 
+static int flow_reflection_split(const struct flow_sample *sample, int n)
+{
+    int remaining = (sample->size << PFREAL_SHIFT) - sample->p;
+    return remaining <= 0 ? 0 :
+           MIN(n, (remaining + sample->dy - 1) / sample->dy);
+}
+
+static __attribute__((noinline, optimize("O3"))) void
+flow_draw_linear(const struct flow_sample *sample, int src_stride,
+                 pix_t *dst, int stride, const struct pf_fade *ink,
+                 const struct ultra_lit *lit)
+{
+    static uint32_t texels[DISPLAY_HEIGHT + 2];
+    uint32_t *at = texels + 1;
+    int size = sample->size, rows = sample->rows;
+    int n = sample->last - sample->first;
+    int split = rows ? flow_reflection_split(sample, n) : n;
+    if (split)
+    {
+        flow_linear_texels(at, sample->src, src_stride, size, sample->x_weight);
+        flow_linear_run(at, size, dst, stride, split, sample->p, sample->dy,
+                        ink, lit);
+    }
+    /* The cover and reflection are separate textures. Filtering clamps at
+     * their seam, where the edge pass mixes the resulting screen pixels. */
+    if (split < n)
+    {
+        int p = sample->p + split * sample->dy - (size << PFREAL_SHIFT);
+        flow_linear_texels(at, sample->refl, rows, rows, sample->x_weight);
+        flow_linear_run(at, rows, dst + split * stride, stride, n - split,
+                        p, sample->dy, ink, lit);
+    }
+}
+
+/* Rows whose texel lies past the cover read on in its reflection. */
+static void flow_draw_nearest(const struct flow_sample *sample, pix_t *dst,
+                              int stride, const struct pf_fade *ink,
+                              const struct ultra_lit *lit)
+{
+    int n = sample->last - sample->first;
+    int limit = sample->size << PFREAL_SHIFT;
+    int split = sample->refl ? flow_reflection_split(sample, n) : n;
+    struct pf_col run = {sample->src, dst, sample->p, sample->dy, split};
+    for (int part = 0; part < 2; part++)
+    {
+        if (run.n > 0)
+        {
+            if (lit)
+            {
+                run.p = ultra_lit_run(run.src, run.px, stride, run.n, run.p,
+                                      run.dp, lit);
+                run.px += run.n * stride;
+            }
+            else if (ink)
+                draw_run_faded(&run, run.n, stride, ink);
+            else
+                draw_run(&run, run.n, stride);
+        }
+        run.src = sample->refl;
+        run.p -= limit;
+        run.n = n - split;
+    }
+#if PF_SHOW_STATS
+    pf_px += n;
+#endif
+}
+
+static int flow_centre_h;
+
 static void flow_draw_span(const struct flow_column *col, int top, int end,
                            pix_t *pixels, int stride, const struct pf_fade *ink)
 {
+    struct ultra_lit light;
+    const struct ultra_lit *lit = NULL;
+    if (ultra_flow_on && !ink)
+    {
+        unsigned a = ultra_flow_light(col->face->fog, col->height >> 16,
+                                      flow_centre_h);
+        light = ultra_lit(a, pf_bg_color);
+        lit = light.a < 32 ? &light : NULL;
+    }
     struct flow_sample sample;
     flow_sample_column(col, top, end, &sample);
     const pix_t *src = sample.src;
     int size = sample.size, y0 = sample.y0, y1 = sample.y1;
-    int first = sample.first, last = sample.last, dy = sample.dy, p = sample.p;
+    int first = sample.first, last = sample.last;
     if (first < last && col->face->linear)
-        flow_draw_linear(&sample, col->face->stride, pixels + first * stride, stride, ink);
+        flow_draw_linear(&sample, col->face->stride, pixels + first * stride,
+                         stride, ink, lit);
     else if (first < last)
-    {
-        struct pf_col run = {src, pixels + first * stride, p, dy, last - first};
-        if (ink)
-            draw_run_faded(&run, run.n, stride, ink);
-        else
-            draw_run(&run, run.n, stride);
-#if PF_SHOW_STATS
-        pf_px += run.n;
-#endif
-    }
+        flow_draw_nearest(&sample, pixels + first * stride, stride, ink, lit);
+    if (col->face->stock_side)
+        return;
     /* Only the outer row on each silhouette has fractional coverage. */
     for (int edge = 0; edge < 2; edge++)
     {
@@ -3765,12 +4172,44 @@ static void flow_draw_span(const struct flow_column *col, int top, int end,
         if (!amount || y < top || y >= end)
             continue;
         unsigned a = ((amount + 512) >> 10) * 4;
-        pix_t pixel = src[edge ? size - 1 : 0];
-        if (ink)
+        pix_t pixel = !edge ? src[0] : sample.refl ? sample.refl[sample.rows - 1]
+                                                   : src[size - 1];
+        if (lit)
+            pixel = ultra_lit_pixel(pixel, lit);
+        else if (ink)
             pixel = fade_color(pixel, ink->a, ink->rb, ink->g);
         pix_t *dest = pixels + y * stride;
         *dest = fade_color(pixel, a, fade_red_blue(*dest) * (256 - a),
                            (*dest & 0x07e0) * (256 - a));
+    }
+}
+
+static void flow_smooth_seams(const struct flow_seams *seams, int x,
+                              int top, int end, pix_t *pixels, int stride)
+{
+    if (x < seams->first || x > seams->last)
+        return;
+    int offset = x - seams->first;
+    int upper = seams->top + offset * seams->top_step;
+    int lower = seams->bottom + offset * seams->bottom_step;
+    int y = upper >> 16;
+    if (y > top && y < end)
+    {
+        pix_t *pixel = pixels + y * stride;
+        unsigned phase = upper & 65535;
+        *pixel = stock_color_mix(*pixel, pixel[-stride],
+                                 (phase + (phase > 32768)) >> 11);
+    }
+    y = lower >> 16;
+    unsigned phase = lower & 65535;
+    int other = y + (phase > 32768 ? 1 : -1);
+    if (y >= top && y < end && other >= top && other < end)
+    {
+        pix_t *pixel = pixels + y * stride;
+        if (other > y)
+            *pixel = stock_color_mix(pixel[stride], *pixel, (phase + 1) >> 11);
+        else
+            *pixel = stock_color_mix(*pixel, pixel[-stride], phase >> 11);
     }
 }
 
@@ -3784,8 +4223,8 @@ static void flow_draw_column(int x, int top, int end, pix_t *pixels,
         return;
     const struct flow_face *face = front->face;
     int y0 = front->y0;
-    int first = (y0 + 65535) >> 16;
-    int last = (y0 + front->height) >> 16;
+    int first = flow_first_row(face, y0);
+    int last = flow_last_row(face, y0 + flow_extent(face, front->height));
     if (flow_top[x] < first || flow_end[x] > last)
     {
         for (const struct flow_face *f = flow_faces; f < face; f++)
@@ -3798,11 +4237,13 @@ static void flow_draw_column(int x, int top, int end, pix_t *pixels,
             struct flow_column back = { y, h, t, f };
             if ((y >> 16) < first && first > top)
                 flow_draw_span(&back, top, MIN(end, first), pixels, stride, ink);
-            if (((y + h + 65535) >> 16) > last && last < end)
+            if (((y + flow_extent(f, h) + 65535) >> 16) > last && last < end)
                 flow_draw_span(&back, MAX(top, last), end, pixels, stride, ink);
         }
     }
     flow_draw_span(front, top, end, pixels, stride, ink);
+    if (face->seams)
+        flow_smooth_seams(face->seams, x, top, end, pixels, stride);
 }
 
 #define FLOW_STRIP_WIDTH 16
@@ -3880,17 +4321,34 @@ static void flow_write_strip(pix_t *frame, const pix_t *strip, int y, int rows)
 static void flow_paint(bool center, int spread, int clear_y, int clear_h)
 {
     uint32_t start = flow_stages ? USEC_TIMER : 0;
+    if (clear_h > 0 && clear_y < pf_chrome_h)
+    {
+        clear_h -= pf_chrome_h - clear_y;
+        clear_y = pf_chrome_h;
+        if (clear_h <= 0)
+            return;
+    }
     for (int x = 0; x < LCD_WIDTH; x++)
     {
         flow_columns[x].height = 0;
         flow_top[x] = pf_height;
         flow_end[x] = 0;
     }
+    const bool stock = stock_look();
+    if (ultra_flow_on)
+    {
+        struct stock_edge centre[2];
+        stock_project(stock_slot_base(0), centre);
+        flow_centre_h = (centre[0].bottom - centre[0].top) >> 16;
+    }
+    art_frame_fallback = art_frame_black = false;
     for (int i = 0; i < flow_count; i++)
         if (center || flow_cards[i].id != center_index)
-            flow_cover_columns(&flow_cards[i], i, spread);
+            flow_cover_columns(&flow_cards[i], i, spread, stock);
         else
             flow_faces[i].end = 0;
+    if (model->external)
+        panel_perf_art_frame(art_frame_fallback, art_frame_black);
     if (flow_stages)
     {
         uint32_t now = USEC_TIMER;
@@ -3901,7 +4359,7 @@ static void flow_paint(bool center, int spread, int clear_y, int clear_h)
     struct pf_fade fade;
     fade_prepare(&fade, 256);
     const struct pf_fade *ink = pf_neighbor_light == 256 ? NULL : &fade;
-    int top = flow_clip_top(), end = flow_clip_end();
+    int top = pf_chrome_h, end = pf_height;
     pix_t *frame = buffer - pf_draw_y_shift * BUFFER_WIDTH;
     uint32_t clear_us = 0;
     if (clear_h > 0)
@@ -3975,11 +4433,17 @@ static void cover_rows(int *y0, int *y1)
             if (MAX(card->edge[0].x, card->edge[1].x) <= 0 ||
                 MIN(card->edge[0].x, card->edge[1].x) >= LCD_WIDTH * 65536)
                 continue;
+            int end[2];
+            for (int e = 0; e < 2; e++)
+            {
+                const struct stock_edge *edge = &card->edge[e];
+                end[e] = edge->bottom + (pf_stock ? (edge->bottom - edge->top) / 2 : 0);
+            }
             lo = MIN(lo, MIN(card->edge[0].top, card->edge[1].top) >> 16);
-            hi = MAX(hi, (MAX(card->edge[0].bottom, card->edge[1].bottom) + 65535) >> 16);
+            hi = MAX(hi, (MAX(end[0], end[1]) + 65535) >> 16);
         }
-        lo = MAX(lo, flow_clip_top());
-        hi = MIN(hi, flow_clip_end());
+        lo = MAX(lo, pf_chrome_h);
+        hi = MIN(hi, pf_height);
     }
     *y0 = MIN(lo, pf_slides_y0);
     *y1 = MAX(hi, pf_slides_y1);
@@ -4121,6 +4585,7 @@ static void move_center(int index)
 /* The covers at rest on the target. */
 static void land(void)
 {
+    flat_key_origin = -1;
     pf_state = pf_idle;
     pf_random_spinning = false;
     slide_frame = center_index << 16;
@@ -4135,7 +4600,8 @@ static void flow_update(void)
     if (!stock_animating(&flow_row, now))
     {
         move_center(target);
-        if (flow_row.phase != STOCK_LEAVE)
+        if (flow_row.phase != STOCK_LEAVE &&
+            flow_row.phase != STOCK_ULTRA_LEAVE)
             stock_init(&flow_row, number_of_slides, target, now, false);
         land();
     }
@@ -4164,6 +4630,15 @@ static void update_scroll_animation(void)
      * several, at half rate or after a late wake, follows the same pace. */
     int adv = 0;
     unsigned sample = anim_sampled_frame - left;
+    if (flat_key_origin >= 0)
+    {
+        int progress = stock_progress(USEC_TIMER - anim_clock, STOCK_SCROLL_US,
+                                      false);
+        int position = flat_key_origin +
+            (int64_t)(target_frame - flat_key_origin) * progress / STOCK_ONE;
+        adv = (position - slide_frame) * step;
+        left = 0;
+    }
     while (left > 0 && adv < remain)
     {
         uint32_t sample_clock = anim_clock + ui_frame_clock(++sample);
@@ -4216,6 +4691,8 @@ static void cleanup(void)
     /* Join before theme callbacks, provider changes or scratch release. */
     end_pf_thread();
     wants_to_quit = true;
+    bar_drop_free();
+    ultra_still_drop();
 
     /* Give the theme back. Whatever comes next draws itself, so no forced
      * redraw from here. */
@@ -4286,7 +4763,13 @@ static bool init(void)
     config_set_defaults(&pf_cfg); /* must appear before pf_config_load */
     pf_config_load();
 
-    pf_show_statusbar = false;
+    pf_stock = ui_theme_style(UI_STYLE_WPS_LAYOUT) == UI_WPS_LAYOUT_CLASSIC;
+    ultra_flow_sync();
+    prefetch_direction = 0;
+    pf_hold_reflections = pf_entry_prepared && ultra_flow_on && stock_look();
+    flow_row.spring = ultra_flow_on;
+    pf_show_statusbar = pf_stock;
+    pf_chrome_h = pf_stock ? ui_theme_metric(UI_METRIC_STATUS_HEIGHT) : 0;
     pf_theme_pushed = true;
     FOR_NB_SCREENS(i)
         viewportmanager_theme_enable(i, pf_show_statusbar, NULL);
@@ -4303,11 +4786,18 @@ static bool init(void)
     struct ui_theme theme;
     ui_theme_snapshot(&theme);
     pf_title_font = ui_theme_font_load(&theme, UI_FONT_TITLE, 64);
+    for (int y = 0; pf_stock && y < ALBUM_BLUR_ROW_PITCH; y++)
+    {
+        uint32_t rgb = ui_theme_gradient_at(
+            &theme.gradient[UI_GRADIENT_SELECTION], y, ALBUM_BLUR_ROW_PITCH,
+            theme.color[UI_COLOR_SELECTION]);
+        panel_bar[y] = LCD_RGBPACK(rgb >> 16, (rgb >> 8) & 0xff, rgb & 0xff);
+    }
     panel_cache_follow_theme();
     pf_body_font = ui_theme_font_load(&theme, UI_FONT_BODY, 64);
 
     /* Flat piles fit in the drawable band. The 3D view uses the panel camera
-     * and clips to the caption's actual line boxes. */
+     * and lets the caption paint over the covers. */
     {
         bool text_at_top;
         int draw_height;
@@ -4484,6 +4974,14 @@ static bool init(void)
         return false;
     }
 
+    if (model->external)
+    {
+        struct dim *placeholder = get_slide(empty_slide_hid);
+        memset16((pix_t *)(placeholder + 1), G_BRIGHT(56),
+                 placeholder->width * placeholder->height);
+        prepare_reflection(placeholder);
+    }
+
     buffer = LCD_BUF;
     buffer += (pf_vp_y + pf_draw_y_shift) * BUFFER_WIDTH; /* offset below
         status bar, plus a TOP text caption's reserved margin, if any (see
@@ -4647,11 +5145,25 @@ static bool frame_due(uint32_t deadline)
  * down to whole ticks, and the last part is slept rather than spun through. */
 static int frame_wait(uint32_t deadline)
 {
+#if defined(HAVE_LCD_VSYNC) && defined(HAVE_BUTTON_FRAME_DEADLINE)
     if (frame_due(deadline))
         return TIMEOUT_NOBLOCK;
     int timeout = ui_clock_wait_until(deadline);
     return timeout == TIMEOUT_NOBLOCK && !frame_due(deadline) ? 1 : timeout;
+#else
+    uint32_t ahead = deadline - (uint32_t)USEC_TIMER;
+    if (!ahead || ahead > PF_DEADLINE_AHEAD_US)
+        return TIMEOUT_NOBLOCK;
+    return MAX(1, ahead / (1000000 / HZ));
+#endif
 }
+
+/* The entrance chrome waits longer than PF_DEADLINE_AHEAD_US. */
+#ifdef IPOD_6G
+#define COVER_CHROME_WAIT ui_clock_wait_until
+#else
+#define COVER_CHROME_WAIT frame_wait
+#endif
 
 #define ALBUM_PANEL_WIDTH ALBUM_BLUR_PANEL_W
 #define ALBUM_PANEL_HEIGHT ALBUM_BLUR_PANEL_H
@@ -4716,13 +5228,19 @@ static struct album_panel {
     struct stock_flip flip;
     int back_handle;
     bool back_ready;
-    unsigned first, second, sampled, trace;
+    /* The flip has yet to draw its first frame. */
+    bool flip_first;
+    unsigned first, second, sampled;
+    struct ui_motion trace;
     /* due is the next flip or list scroll frame's deadline. */
     uint32_t clock, opened, due;
     unsigned painted_rows, painted_discs;
     bool open_logged;
+    const char *open_path, *open_reason, *open_art;
+    unsigned open_frames;
+    bool open_cached, open_scene;
     long next_read;
-    bool live, moving, dirty, missing, play_pending, play_failed, have_blur;
+    bool live, opening, moving, dirty, missing, play_pending, play_failed, have_blur;
     char fitted_title[CAROUSEL_TRACK_TEXT], fitted_artist[CAROUSEL_TRACK_TEXT];
     char count_label[80];
     int dot_x, count_x;
@@ -4763,6 +5281,14 @@ static void panel_ink(struct panel_ink *ink)
     ink->mark_width = ui_theme_metric(UI_METRIC_LIST_SELECTION_WIDTH);
     ink->mark_alpha = ui_theme_metric(UI_METRIC_LIST_SELECTION_ALPHA);
     round_rect_build_mask(ink->mark_mask, 1, ink->mark_alpha);
+    if (stock_look())
+    {
+        /* Stock's back: white text on its blue header, rows in the list's
+         * own colour, edged in the header tile's last row. */
+        ink->text = ink->title;
+        ink->title = LCD_RGBPACK(255, 255, 255);
+        ink->edge = LCD_RGBPACK(126, 129, 131);
+    }
 }
 
 /* The marker beside the selected row at `y`. */
@@ -4779,6 +5305,7 @@ static void panel_mark(int y, const struct panel_ink *ink)
 
 static void panel_layout_header(void);
 static void panel_layout_digits(void);
+static void prepare_stock_back(void);
 static void panel_layout_track(struct panel_track *row);
 
 static struct album_blur_source panel_blur_source(int index)
@@ -4800,11 +5327,27 @@ static void panel_drop_pages(void)
     panel.cached_first = panel.adjacent_first = -1;
 }
 
+/* Write after the turn, outside the interval between its frame submissions. */
+static void note_album_open(bool finished, const char *reason)
+{
+    if (!panel.open_path)
+        return;
+    const char *result = panel.open_frames ? "flip" :
+                         finished ? "cut" : "cancelled";
+    const char *back = flat_view() ? "flat" :
+                       panel.back_handle > 0 ? "texture" : "solid";
+    ui_perf_album_open(panel.open_path, model->external, panel.open_cached,
+                       panel.open_art, panel.open_scene, result, reason,
+                       back, panel.open_frames, panel.trace.trace != 0);
+    panel.open_path = NULL;
+}
+
 static void close_album_panel(void)
 {
     if (!panel.live)
         return;
-    ui_perf_end(panel.trace);
+    ui_motion_end(&panel.trace);
+    note_album_open(false, "interrupted");
     if (panel.back_handle > 0)
         core_free(panel.back_handle);
     panel_drop_pages();
@@ -4819,13 +5362,41 @@ static bool request_panel(int index, struct panel_request *request)
     return model->panel_request(index, request);
 }
 
-static bool open_album_panel(int selected, int top)
+static void note_album_request(const char *path, bool scene)
 {
+    if (!ui_perf_enabled())
+        return;
+    panel.open_path = path;
+    panel.open_scene = scene;
+    panel.open_frames = 0;
+    panel.open_cached = panel.cached != NULL;
+    buf_ctx_lock();
+    struct dim *art = surface(&center_slide);
+    if (!art || art == get_slide(empty_slide_hid))
+        panel.open_art = "placeholder";
+    else if (model->external)
+    {
+        unsigned quality = cover_art_version(&center_slide) & 3;
+        panel.open_art = quality < 2 ? "placeholder" :
+                         quality == 2 ? "preview" : "ready";
+    }
+    else
+        panel.open_art = "ready";
+    buf_ctx_unlock();
+}
+
+static void open_album_panel(int selected, int top, const char *path,
+                             bool scene)
+{
+    panel.opened = USEC_TIMER;
+    note_album_request(path, scene);
     if (!model->panel_request || !request_panel(center_index, &panel.request))
-        return false;
+    {
+        note_album_open(false, "no-request");
+        return;
+    }
     if (!flat_view())
         panel.back_handle = core_alloc_free_space(256 * 256 * sizeof(pix_t));
-    panel.opened = USEC_TIMER;
     caption_artist.valid = false;
     panel_cache_hold_fonts(true);
     struct ui_theme theme;
@@ -4833,6 +5404,7 @@ static bool open_album_panel(int selected, int top)
     panel.solid = theme.background[UI_BG_LIST] == UI_BG_SOLID;
     panel_perf_record(PP_SELECT, 0, center_index, model->external);
     panel.live = true;
+    panel.opening = true;
     panel.count = -1;
     panel.cached_first = panel.adjacent_first = -1;
     panel.album_font = panel.title_font = panel.small_font = -1;
@@ -4843,13 +5415,14 @@ static bool open_album_panel(int selected, int top)
     panel.top = top;
     panel.scroll_y = top * PANEL_PITCH;
     panel.dirty = panel.missing = true;
+    panel.next_read = current_tick;
     const struct panel_cached *hit = panel_cache_acquire(&panel.request, 0);
     if (hit)
     {
+        panel.open_cached = true;
         panel_perf_record(PP_RAM, USEC_TIMER - panel.opened, center_index, model->external);
         panel_cache_release(hit);
     }
-    return true;
 }
 
 static int flip_position(unsigned frame)
@@ -4864,28 +5437,58 @@ static int flip_position(unsigned frame)
 
 static void flip_to(bool open)
 {
-    if (!flat_view())
+    if (panel.moving && panel.to == (open ? FLIP_OPEN : 0))
+        return;
+    bool flat = flat_view();
+    uint32_t now = USEC_TIMER;
+    uint32_t requested_at = open ? panel.opened : now;
+    struct stock_pose current = stock_slot_base(0);
+    if (panel.moving)
     {
-        if (panel.moving && panel.to == (open ? FLIP_OPEN : 0))
-            return;
-        uint32_t now = USEC_TIMER;
-        struct stock_pose current = panel.moving ? stock_flip_pose(&panel.flip, now) :
-            stock_current(&flow_row, center_index, now, stock_scroll_progress(&flow_row, now)).pose;
-        ui_perf_end(panel.trace);
+        if (flat)
+            panel.position = flip_position(ui_clock_frame(now - panel.clock));
+        else
+            current = stock_flip_pose(&panel.flip, now);
+    }
+    ui_motion_end(&panel.trace);
+    if (!open)
+        note_album_open(false, "interrupted");
+    if (!flat)
+    {
+        /* Build the back before starting the clock. If RAM is tight, the
+         * same turn can use a solid back until the live panel takes over. */
+        if (pf_motion_scale && panel.back_handle > 0 &&
+            (!panel.moving || !panel.back_ready))
+        {
+            buf_ctx_lock();
+            prepare_stock_back();
+            buf_ctx_unlock();
+        }
+        if (open && !panel.moving && flow_row.length)
+        {
+            now = USEC_TIMER;
+            current = stock_current(&flow_row, center_index, now,
+                                    stock_scroll_progress(&flow_row, now)).pose;
+            /* Fast wheel input can select a wall beyond the visible strip.
+             * Give that album a front face to turn from. */
+            if (current.x <= -STOCK_BAND * STOCK_ONE ||
+                current.x >= STOCK_BAND * STOCK_ONE ||
+                stock_abs(current.yaw) >= 90 * STOCK_ONE)
+                current = stock_slot_base(0);
+        }
+        panel.moving = pf_motion_scale != 0;
+        if (panel.moving)
+            panel.trace = ui_motion_begin(open ? "cover-flip-open" :
+                                               "cover-flip-close");
+        ui_perf_ready(panel.trace.trace, requested_at);
+        now = USEC_TIMER;
         stock_flip_start(&panel.flip, open ? STOCK_TO_BACK : STOCK_TO_FRONT, current, now);
         panel.clock = panel.due = now;
         panel.to = open ? FLIP_OPEN : 0;
-        panel.moving = pf_motion_scale && panel.back_handle > 0;
         panel.position = panel.moving ? FLIP_MID : panel.to;
-        panel.back_ready = false;
+        panel.flip_first = panel.moving && (stock_look() || open);
         panel.dirty = true;
-        panel.trace = panel.moving ? ui_perf_begin(open ? "cover-flip-open" : "cover-flip-close") : 0;
         return;
-    }
-    if (panel.moving)
-    {
-        panel.position = flip_position(ui_clock_frame((uint32_t)USEC_TIMER - panel.clock));
-        ui_perf_end(panel.trace);
     }
     panel.from = panel.position;
     panel.to = open ? FLIP_OPEN : 0;
@@ -4894,15 +5497,24 @@ static void flip_to(bool open)
      * each half. The closing path undoes the opening curves. */
     unsigned first = ui_theme_duration(open ? ANIM_F(9) : ANIM_F(8));
     unsigned second = ui_theme_duration(open ? ANIM_F(9) : ANIM_F(7));
+    if (open && pf_motion_scale)
+    {
+        /* Even the fastest setting needs a pose between front and back. */
+        first = MAX(first, 2u);
+        second = MAX(second, 2u);
+    }
     panel.first = (first * abs(panel.via - panel.from) + FLIP_MID - 1) / FLIP_MID;
     panel.second = (second * abs(panel.to - panel.via) + FLIP_MID - 1) / FLIP_MID;
     panel.sampled = (unsigned)-1;
-    panel.clock = panel.due = ui_clock_start();
     panel.moving = panel.first || panel.second;
+    panel.flip_first = open && panel.moving;
     panel.dirty = true;
     if (!panel.moving)
         panel.position = panel.to;
-    panel.trace = panel.moving ? ui_perf_begin(open ? "cover-flip-open" : "cover-flip-close") : 0;
+    if (panel.moving)
+        panel.trace = ui_motion_begin(open ? "cover-flip-open" : "cover-flip-close");
+    ui_perf_ready(panel.trace.trace, requested_at);
+    panel.clock = panel.due = ui_clock_start();
 }
 
 static const struct panel_cached *panel_disc_data(void)
@@ -4998,7 +5610,8 @@ static void panel_read_rows(void)
             panel.missing = true;
         else
         {
-            if (row->index != track + 1)
+            if (row->index != track + 1 || (panel.request.remote &&
+                (row->duration != source->duration || strcmp(row->title, source->title))))
             {
                 memset(row, 0, sizeof(*row));
                 row->index = track + 1;
@@ -5014,7 +5627,7 @@ static void panel_read_rows(void)
             if (playing != row->playing)
                 panel.dirty = true;
             row->playing = playing;
-            if (!row->glyphs_ready)
+            if (!row->glyphs_ready || panel.opening)
             {
                 panel_layout_track(row);
                 panel.dirty |= row->glyphs_ready;
@@ -5046,11 +5659,14 @@ static int panel_page_adjacent(int first)
 
 static bool panel_acquire_page(const struct panel_cached **data, int *slot_first, int first)
 {
-    if (*data && *slot_first == first)
+    if (*data && *slot_first == first && !panel.request.remote)
         return false;
     const struct panel_cached *next = first < 0 ? NULL : panel_cache_acquire(&panel.request, first);
-    if (!next && (first >= 0 || !*data))
+    if (next == *data || (!next && first >= 0))
+    {
+        panel_cache_release(next);
         return false;
+    }
     /* Neither old pack is used until the final pair has been bound. */
     panel_cache_bind(NULL, NULL);
     panel_cache_release(*data);
@@ -5071,7 +5687,7 @@ static void panel_read_tracks(void)
         panel.adjacent = old;
         panel.adjacent_first = old_first;
     }
-    bool had_page = panel.cached || panel.adjacent;
+    int previous_count = panel.count;
     bool changed = panel_acquire_page(&panel.cached, &panel.cached_first, first);
     changed |= panel_acquire_page(&panel.adjacent, &panel.adjacent_first, nearby);
     panel_cache_bind(panel.cached, panel.adjacent);
@@ -5087,14 +5703,15 @@ static void panel_read_tracks(void)
         strlcpy(panel.header.artist, panel_cache_artist(panel.cached), sizeof(panel.header.artist));
         if (update_header)
             panel.header_ready = false;
-        if (!had_page)
+        if (previous_count != panel.count)
         {
             panel.selected = MAX(0, MIN(panel.count - 1, panel.selected));
             panel_follow_selection(false);
         }
         panel.dirty = true;
     }
-    if (!panel.header_ready && panel.album_font >= 0 && panel.title_font >= 0)
+    if ((!panel.header_ready || panel.opening) &&
+        panel.album_font >= 0 && panel.title_font >= 0)
     {
         panel_layout_header();
         panel.dirty |= panel.header_ready;
@@ -5103,6 +5720,31 @@ static void panel_read_tracks(void)
     if (panel.title_font >= 0 && panel.small_font >= 0)
         panel_read_rows();
     panel.next_read = current_tick + MAX(1, HZ / 25);
+}
+
+/* The first back uses the same leased glyph packs as the live panel. */
+static bool panel_opening_ready(void)
+{
+    if (!panel.cached || !panel.header_ready)
+        return false;
+    int disc;
+    int track = panel_first_track(panel.scroll_y / PANEL_PITCH, &disc);
+    for (int i = 0; i < ALBUM_PANEL_ROWS && track < panel.count; i++)
+    {
+        if (disc < panel.disc_count && panel_disc_track(disc) == track)
+        {
+            char label[80];
+            panel_disc_label(disc++, label, sizeof(label));
+            if (!font_prefetch_text(panel.small_font, label))
+                return false;
+            continue;
+        }
+        const struct panel_track *row = &panel.rows[track % PANEL_CACHE];
+        if (row->index != track + 1 || !row->glyphs_ready)
+            return false;
+        track++;
+    }
+    return true;
 }
 
 /* Only snapshot RAM provider state here. Track lookups, disk reads and font
@@ -5149,7 +5791,7 @@ static void panel_request_window(void)
 
     /* Keep neighbouring albums warm when the active panel is on its first
      * page. Additional pages of the active album take the next slot first. */
-    if (count && window[0].first == 0)
+    if (count && !window[0].remote && window[0].first == 0)
     {
         if (center_index > 0 && count < PANEL_WINDOW &&
             request_panel(center_index - 1, &window[count]))
@@ -5236,7 +5878,7 @@ static void panel_layout_header(void)
     panel.count_label[0] = 0;
     if (panel.selecting)
         snprintf(panel.count_label, sizeof(panel.count_label), str(LANG_N_SELECTED), panel.marked);
-    else if (panel.count >= 0)
+    else if (panel.count >= 0 && !stock_look())
     {
         const char *format = panel_chinese() ? "%d 首" : (const char *)str(LANG_N_TRACKS_TITLE);
         int year = panel.request.album.year;
@@ -5256,13 +5898,14 @@ static void panel_layout_header(void)
     panel_fit(panel.header.title, panel.fitted_title, sizeof(panel.fitted_title),
               title, budget);
     int spacing = font_getstringsize(panel_middot, NULL, NULL, small);
-    if (panel.count >= 0)
+    bool counted = panel.count >= 0 && *panel.count_label;
+    if (counted)
         budget -= spacing + font_getstringsize(panel.count_label, NULL, NULL, small);
     panel.fitted_artist[0] = 0;
     if (budget >= 3 * font_get_width(font_get(small), '.'))
         panel_fit(panel.header.artist, panel.fitted_artist, sizeof(panel.fitted_artist),
                   small, budget);
-    if (panel.count >= 0 && *panel.fitted_artist)
+    if (counted && *panel.fitted_artist)
     {
         panel.dot_x = PANEL_LEFT + font_getstringsize(panel.fitted_artist, NULL, NULL, small);
         panel.count_x = panel.dot_x + spacing;
@@ -5328,7 +5971,7 @@ static void panel_header(const struct panel_ink *ink)
     if (ready)
         lcd_putsxy(PANEL_LEFT, title_y, panel.fitted_title);
     lcd_setfont(meta);
-    lcd_set_foreground(ink->text);
+    lcd_set_foreground(stock_look() ? ink->title : ink->text);
     if (ready && *panel.fitted_artist)
         lcd_putsxy(PANEL_LEFT, y, panel.fitted_artist);
     if (ready && panel.dot_x)
@@ -5471,7 +6114,15 @@ static void panel_paint_track(struct viewport *rows, int track, int y,
     struct panel_track *row = &panel.rows[track % PANEL_CACHE];
     bool selected = track == panel.selected;
     pix_t text = selected ? ink->selected_text : ink->text;
-    if (selected)
+    if (selected && stock_look())
+    {
+        for (int i = 0; i < PANEL_PITCH; i++)
+        {
+            lcd_set_foreground(panel_bar[i]);
+            lcd_hline(1, rows->width - 2, y + i);
+        }
+    }
+    else if (selected)
         panel_mark(y, ink);
     bool ready = row->index == track + 1 && row->glyphs_ready;
     if (ready)
@@ -5626,11 +6277,21 @@ static void NO_INLINE paint_album_panel(void)
     {
         lcd_clear_viewport();
         lcd_set_foreground(ink.band);
-        lcd_fillrect(1, 1, view.width - 2, PANEL_DIVIDER - 1);
+        if (!stock_look())
+            lcd_fillrect(1, 1, view.width - 2, PANEL_DIVIDER - 1);
     }
-    /* The card runs off the bottom of the screen: no edge there. */
+    /* The card runs off the bottom of the screen: no edge there. Stock's
+     * header tile starts at the card's top, its edge row below the tile. */
     lcd_set_foreground(ink.edge);
-    lcd_hline(0, view.width - 1, 0);
+    if (stock_look())
+    {
+        ui_art_tile(STOCK_ART_COVERFLOW_BACKSIDE_TOP, view.x, view.y,
+                    view.width, false,
+                    (struct ui_rect){view.x, view.y, view.width, PANEL_DIVIDER});
+        lcd_hline(0, view.width - 1, PANEL_DIVIDER - 1);
+    }
+    else
+        lcd_hline(0, view.width - 1, 0);
     lcd_vline(0, 1, view.height - 1);
     lcd_vline(view.width - 1, 1, view.height - 1);
 
@@ -5712,10 +6373,16 @@ static void prepare_stock_back(void)
     panel.back_ready = true;
 }
 
+/* Lights the quads stock_draw_part() maps while set: Ultra's album turn. */
+static struct ultra_lamp *stock_lamp;
+
 /* Map a column-major square onto the two projected vertical edges.
- * The panel reads left to right when the back faces the viewer. */
-static void stock_draw_clipped_quad(pix_t *dst, struct stock_pose pose, const pix_t *texture,
-                            int tex_w, int tex_h, int stride, const struct ui_rect *clip)
+ * The panel reads left to right when the back faces the viewer. With
+ * `reflection`, map instead the quad half as tall directly below the face,
+ * whose texture holds tex_h texels a column. */
+static void stock_draw_part(pix_t *dst, struct stock_pose pose, const pix_t *texture,
+                            int tex_w, int tex_h, int stride,
+                            const struct ui_rect *clip, bool reflection)
 {
     struct stock_edge edge[2];
     stock_project(pose, edge);
@@ -5728,16 +6395,24 @@ static void stock_draw_clipped_quad(pix_t *dst, struct stock_pose pose, const pi
         return;
     int hl = left.bottom - left.top, hr = right.bottom - right.top;
     bool mirror = reverse != stock_back_face(pose);
+    if (stock_lamp)
+        ultra_lamp_aim(stock_lamp, pose, edge);
     for (int x = first; x < end; x++)
     {
         int t = ((int64_t)((x << 16) + 32768 - left.x) << 16) / width;
         int h = hl + ((int64_t)(hr - hl) * t >> 16);
         int top = left.top + ((int64_t)(right.top - left.top) * t >> 16);
+        int u_height = h;
+        if (reflection)
+        {
+            top += h;
+            h /= 2;
+        }
         int y = MAX(clip->y, (top + 32767) >> 16);
         int bottom = MIN(clip->y + clip->height, (top + h + 32767) >> 16);
         if (bottom <= y)
             continue;
-        int u = ((int64_t)hr * t * tex_w / h) >> 16;
+        int u = ((int64_t)hr * t * tex_w / u_height) >> 16;
         u = MIN(tex_w - 1, u);
         if (mirror)
             u = tex_w - 1 - u;
@@ -5745,15 +6420,54 @@ static void stock_draw_clipped_quad(pix_t *dst, struct stock_pose pose, const pi
         int v = ((int64_t)((y << 16) + 32768 - top) * dy) >> 16;
         struct pf_col col = {texture + u * stride, dst + y * BUFFER_WIDTH + x,
                              v, dy, bottom - y};
-        draw_run(&col, col.n, BUFFER_WIDTH);
+        struct ultra_lit lit;
+        if (stock_lamp && ultra_lamp_column(stock_lamp, t, &lit))
+            ultra_lit_run(col.src, col.px, BUFFER_WIDTH, col.n, col.p, col.dp,
+                          &lit);
+        else
+            draw_run(&col, col.n, BUFFER_WIDTH);
     }
+}
+
+static void stock_draw_clipped_quad(pix_t *dst, struct stock_pose pose, const pix_t *texture,
+                            int tex_w, int tex_h, int stride, const struct ui_rect *clip)
+{
+    stock_draw_part(dst, pose, texture, tex_w, tex_h, stride, clip, false);
+}
+
+/* A cover's reflection, `refl` holding reflection_rows(side) texels for
+ * each of its `side` columns. */
+static void stock_draw_reflection(pix_t *dst, struct stock_pose pose,
+                                  const pix_t *refl, int side)
+{
+    if (!refl)
+        return;
+    const struct ui_rect screen = {0, pf_chrome_h, LCD_WIDTH, LCD_HEIGHT - pf_chrome_h};
+    int rows = reflection_rows(side);
+    stock_draw_part(dst, pose, refl, side, rows, rows, &screen, true);
 }
 
 static void stock_draw_quad(pix_t *dst, struct stock_pose pose, const pix_t *texture,
                             int tex_w, int tex_h, int stride)
 {
-    const struct ui_rect screen = {0, 0, LCD_WIDTH, LCD_HEIGHT};
+    const struct ui_rect screen = {0, pf_chrome_h, LCD_WIDTH, LCD_HEIGHT - pf_chrome_h};
     stock_draw_clipped_quad(dst, pose, texture, tex_w, tex_h, stride, &screen);
+}
+
+/* The covers behind the turn; Ultra draws them once while the row holds
+ * still and copies them back after. */
+static void flip_backdrop(uint32_t now)
+{
+    pix_t *rows = buffer + (pf_chrome_h - pf_draw_y_shift) * BUFFER_WIDTH;
+    size_t pixels = (size_t)(pf_height - pf_chrome_h) * BUFFER_WIDTH;
+    uint32_t key = panel.flip.start_us + center_index +
+                   pf_slides_loaded * 2654435761u;
+    bool still = ultra_flow_on && !stock_animating(&flow_row, now);
+    if (still && ultra_still_restore(rows, pixels, key))
+        return;
+    flow_paint(false, 0, 0, pf_height);
+    if (still)
+        ultra_still_keep(rows, pixels, key);
 }
 
 static void render_stock_flip(struct stock_pose pose, int album, uint32_t now,
@@ -5762,14 +6476,19 @@ static void render_stock_flip(struct stock_pose pose, int album, uint32_t now,
     coverflow_place(now);
     bool visible = pose.x > -STOCK_BAND * STOCK_ONE && pose.x < STOCK_BAND * STOCK_ONE;
     bool back = stock_back_face(pose);
-    if (visible && back && !panel.back_ready)
-        prepare_stock_back();
-    flow_paint(false, 0, 0, pf_height);
-    if (visible && back && panel.back_handle > 0)
+    flip_backdrop(now);
+    struct ultra_lamp lamp;
+    stock_lamp = ultra_flow_on ? &lamp : NULL;
+    if (visible && back && panel.back_ready && panel.back_handle > 0)
     {
         const pix_t *tex = core_get_data_pinned(panel.back_handle);
         stock_draw_quad(LCD_BUF, pose, tex, 256, 256, 256);
         core_put_data_pinned((void *)tex);
+    }
+    else if (visible && back)
+    {
+        pix_t color = ui_theme_rgb565(UI_COLOR_MODAL_BG);
+        stock_draw_quad(LCD_BUF, pose, &color, 1, 1, 1);
     }
     else if (visible && !back)
     {
@@ -5781,8 +6500,11 @@ static void render_stock_flip(struct stock_pose pose, int album, uint32_t now,
             const pix_t *crop = (const pix_t *)(bmp + 1) +
                 (bmp->width - size) / 2 * bmp->height + (bmp->height - size) / 2;
             stock_draw_quad(LCD_BUF, pose, crop, size, size, bmp->height);
+            if (stock_look())
+                stock_draw_reflection(LCD_BUF, pose, slide_reflection(bmp), size);
         }
     }
+    stock_lamp = NULL;
     if (show_label)
         model->draw_text();
 }
@@ -5823,6 +6545,7 @@ static void NO_INLINE render_album_flip(int position, pix_t color)
 
 static void draw_album_flip(bool present)
 {
+    uint32_t render_start = panel.trace.trace ? USEC_TIMER : 0;
     show_carousel_entry();
     lcd_set_viewport(&pf_vp);
     pf_update_dynamic_colors();
@@ -5831,7 +6554,6 @@ static void draw_album_flip(bool present)
     lcd_set_drawmode(DRMODE_FG);
     pix_t color = ui_theme_rgb565(UI_COLOR_MODAL_BG);
     buf_ctx_lock();
-    uint32_t render_start = panel.trace ? USEC_TIMER : 0;
     if (flat_view())
         render_album_flip(panel.position, color);
     else if (panel.position == FLIP_OPEN || !panel.position)
@@ -5839,6 +6561,7 @@ static void draw_album_flip(bool present)
         uint32_t now = USEC_TIMER;
         if (flow_row.phase != STOCK_REST && !stock_animating(&flow_row, now))
             stock_init(&flow_row, number_of_slides, center_index, now, false);
+        ultra_still_drop();
         coverflow_place(now);
         flow_paint(!panel.position, 0, 0, pf_height);
         if (!panel.position)
@@ -5847,9 +6570,12 @@ static void draw_album_flip(bool present)
     else
     {
         uint32_t now = USEC_TIMER;
-        render_stock_flip(stock_flip_pose(&panel.flip, now), center_index, now, panel.to == 0);
+        uint32_t sample = panel.flip_first && panel.to == FLIP_OPEN ?
+                          panel.flip.start_us : now;
+        render_stock_flip(stock_flip_pose(&panel.flip, sample), center_index,
+                          now, panel.to == 0);
     }
-    uint32_t render = panel.trace ? (uint32_t)USEC_TIMER - render_start : 0;
+    uint32_t render = panel.trace.trace ? (uint32_t)USEC_TIMER - render_start : 0;
     buf_ctx_unlock();
     bool opened = false;
     if (panel.position == FLIP_OPEN)
@@ -5868,7 +6594,7 @@ static void draw_album_flip(bool present)
         return;
     uint32_t submit = USEC_TIMER;
     lcd_update();
-    if (panel.trace)
+    if (panel.trace.trace)
     {
         uint32_t submitted = USEC_TIMER;
         ui_perf_note_render(render);
@@ -5889,6 +6615,36 @@ static void draw_album_flip(bool present)
  * deadlines; other changes draw when they come. */
 static void step_album_flip(void)
 {
+    if (panel.opening || panel.to == FLIP_OPEN)
+    {
+        panel.album_font = panel_cache_font(PANEL_ALBUM);
+        panel.title_font = panel_cache_font(PANEL_BODY);
+        panel.small_font = panel_cache_font(PANEL_SMALL);
+    }
+    if (panel.opening)
+    {
+        if (!lcd_active() || TIME_BEFORE(current_tick, panel.next_read))
+            return;
+        panel_read_tracks();
+        bool ready = panel_opening_ready();
+        const struct panel_cache_row *selected = panel_source_row(panel.selected);
+        bool can_wait = !panel.request.remote || (selected && *selected->title);
+        /* Allow local disk spin-up and the subsequent metadata/glyph reads. */
+        uint32_t wait_us = panel.request.remote ? 2000000u : 4000000u;
+        if (!ready && can_wait && (uint32_t)USEC_TIMER - panel.opened < wait_us)
+            return;
+        panel.opening = false;
+        /* Finish any scene entry before painting the back or starting the
+         * flip clock. A cold panel turns with the same loading state it
+         * would show when flat. */
+        show_carousel_entry();
+        panel.open_reason = ready ? "ready" : !can_wait ? "remote-loading" :
+                            panel.cached ? "glyph-timeout" : "page-timeout";
+        flip_to(true);
+        if (!panel.moving)
+            panel.open_reason = "motion-off";
+    }
+    bool turning_open = panel.moving && panel.to == FLIP_OPEN;
     bool done = false;
     bool scrolling = panel.scroll_frames && panel.position == FLIP_OPEN &&
                      panel.to == FLIP_OPEN;
@@ -5901,13 +6657,15 @@ static void step_album_flip(void)
     {
         if (!flat_view())
         {
-            done = stock_flip_done(&panel.flip, USEC_TIMER);
+            done = !(turning_open && panel.flip_first) &&
+                   stock_flip_done(&panel.flip, USEC_TIMER);
             panel.position = done ? panel.to : FLIP_MID;
             panel.dirty = true;
         }
         else
         {
-            unsigned frame = ui_clock_frame((uint32_t)USEC_TIMER - panel.clock);
+            unsigned frame = panel.flip_first ? 0 :
+                             ui_clock_frame((uint32_t)USEC_TIMER - panel.clock);
             if (frame != panel.sampled)
             {
                 panel.sampled = frame;
@@ -5917,26 +6675,25 @@ static void step_album_flip(void)
             done = frame >= panel.first + panel.second;
         }
     }
-    if (!flat_view() || (panel.position == FLIP_OPEN && panel.to == FLIP_OPEN))
+    /* Keep the prepared back unchanged through every turning frame. */
+    bool landed_open = panel.position == FLIP_OPEN && panel.to == FLIP_OPEN;
+    if (!panel.moving && (!flat_view() || landed_open))
     {
         unsigned blur_generation = album_blur_generation();
         if (blur_generation != panel.blur_generation)
         {
             panel.blur_generation = blur_generation;
-            /* A cold blur can arrive while either flip shows the back. */
             if (!panel.solid && !panel.have_blur)
                 panel.back_ready = false;
             panel.dirty = true;
         }
     }
-    if (panel.to == FLIP_OPEN && (panel.position == FLIP_OPEN || !flat_view()))
+    if (landed_open || (panel.to == FLIP_OPEN && !flat_view()))
     {
-        panel.album_font = panel_cache_font(PANEL_ALBUM);
-        panel.title_font = panel_cache_font(PANEL_BODY);
-        panel.small_font = panel_cache_font(PANEL_SMALL);
         if (panel.scroll_frames && due)
             panel_step_scroll();
-        if (!panel.resuming && !TIME_BEFORE(current_tick, panel.next_read))
+        if (!panel.moving && !panel.resuming &&
+            !TIME_BEFORE(current_tick, panel.next_read))
             panel_read_tracks();
     }
     if (panel.position == FLIP_OPEN && panel.to == FLIP_OPEN && !animating &&
@@ -5949,20 +6706,32 @@ static void step_album_flip(void)
     {
         draw_album_flip(true);
         panel.resuming = false;
+        if (panel.flip_first && panel.moving)
+        {
+            uint32_t late = stock_rebase(&panel.clock);
+            if (!flat_view())
+                panel.flip.start_us += late;
+        }
+        if (turning_open && !panel.flip_first &&
+            panel.position > 0 && panel.position < FLIP_OPEN)
+            panel.open_frames++;
+        panel.flip_first = false;
     }
     if (animating && due)
     {
         uint32_t start = panel.moving || walls ? panel.clock : panel.scroll_clock;
-        panel.due = ui_pace_next(&panel_pace, start);
+        panel.due = flow_pace_next(&panel_pace, start);
     }
     if (draw)
     {
         if (done)
         {
-            ui_perf_end(panel.trace);
-            panel.trace = 0;
+            ui_motion_end(&panel.trace);
+            note_album_open(true, panel.open_reason);
             panel.moving = false;
         }
+        else if (!panel.moving && panel.position == FLIP_OPEN)
+            note_album_open(true, panel.open_reason);
         if (!panel.position && !panel.moving)
             close_album_panel();
     }
@@ -6184,7 +6953,15 @@ static int album_panel_action(int button)
         if (panel.selecting)
             panel_toggle_mark();
         else if (panel.to == 0)
+        {
+            panel.opened = USEC_TIMER;
+            note_album_request("reverse-close", false);
+            panel.open_reason = "reversed";
             flip_to(true);
+            if (!panel.moving)
+                panel.open_reason = pf_motion_scale ? "already-open" :
+                                                      "motion-off";
+        }
         else if (panel.count > 0 && !panel.play_pending)
         {
             panel.play_failed = false;
@@ -6192,7 +6969,7 @@ static int album_panel_action(int button)
             if (!row)
                 break;
             int ret = model->panel_play(center_index, panel.selected, &panel.request, row);
-            if (!flat_view() || ret != CAROUSEL_PLAY_PENDING)
+            if (ret != CAROUSEL_PLAY_PENDING)
                 return ret;
             panel.play_pending = true;
             panel.dirty = true;
@@ -6217,6 +6994,20 @@ static void paint_slides(const struct ui_view *view, const struct ui_view_frame 
     render_all_slides(frame->clip.y - pf_vp_y, frame->clip.height);
 }
 
+/* A hidden caption still queues its glyphs, so it can show on time. */
+static void prefetch_caption(int index)
+{
+    struct carousel_album_header text;
+    int font = carousel_caption_font(true);
+    if (model->caption_at && index >= 0 && index < number_of_slides &&
+        model->caption_at(index, &text))
+    {
+        font_prefetch_text(font, ".0123456789 \xe2\x80\x93");
+        font_prefetch_text(font, text.title);
+        font_prefetch_text(font, text.artist);
+    }
+}
+
 static void paint_caption(const struct ui_view *view, const struct ui_view_frame *frame)
 {
     struct carousel_frame *paint = view->data;
@@ -6238,7 +7029,10 @@ static void paint_caption(const struct ui_view *view, const struct ui_view_frame
         }
     }
 #if !PF_SHOW_STATS
-    model->draw_text();
+    if (!pf_caption_hidden)
+        model->draw_text();
+    else
+        prefetch_caption(carousel_caption_index());
 #endif
     /* A caption that drew nothing leaves its rows to be cleared here. */
     if (caption_clear_h > 0)
@@ -6375,6 +7169,15 @@ static void remember_current_cover(void)
         cover_resume_dirty = true;
 }
 
+static bool split_caption_transfer(void)
+{
+#ifdef HAVE_LCD_VSYNC
+    return lcd_te_async_enabled();
+#else
+    return false;
+#endif
+}
+
 /* The DMA producer has one pending staging slot. Leave it to the artwork
  * until the interrupt claims its buffer. The driver still arbitrates a race
  * with another producer after this check. */
@@ -6418,22 +7221,228 @@ static bool flow_present_fade(struct ui_scene *source, unsigned opacity)
     if (opacity >= UI_FULL_OPACITY || !flow_count)
         return ui_scene_present_fade(source, opacity, NULL, NULL);
     static int16_t fade_top[LCD_WIDTH], fade_end[LCD_WIDTH];
-    const int top = flow_clip_top(), end = flow_clip_end();
+    const int top = pf_chrome_h, end = pf_height;
     for (int x = 0; x < LCD_WIDTH; x++)
     {
         const struct flow_column *c = &flow_columns[x];
         int first = MIN(flow_top[x], c->y0 >> 16);
-        int last = MAX(flow_end[x], (c->y0 + c->height + 65535) >> 16);
+        int last = MAX(flow_end[x],
+                       (c->y0 + (c->height ? flow_extent(c->face, c->height) : 0)
+                        + 65535) >> 16);
         fade_top[x] = c->height ? MAX(top, first) : 0;
         fade_end[x] = c->height ? MIN(end, last) : 0;
     }
     return ui_scene_present_fade(source, opacity, fade_top, fade_end);
 }
 
+/* The stock look slides the menu instead of fading it: on the way in its
+ * rows leave to the left with quadratic ease-in while the covers show at
+ * once in the pane's place; on the way out, after the first 50 ms, the rows
+ * return from the left and the pane from the right with quadratic ease-out
+ * in 200 ms. A leave that interrupts the entry brings the rows back from
+ * where they had reached. */
+#define FLOW_SPLIT_LEAVE_DELAY_US 50000u
+static int flow_split_entered(uint32_t age)
+{
+    int u = MIN(age, FLOW_MENU_FADE_US) * 256 / FLOW_MENU_FADE_US;
+    return MENU_PANE_X * u * u / 65536;
+}
+
+static bool flow_present_split(struct ui_scene *source, uint32_t age, bool leave,
+                               int rows_from)
+{
+    const int half = MENU_PANE_X;
+    if (!leave)
+        return ui_scene_present_split(source, -flow_split_entered(age), half);
+    const uint32_t duration = FLOW_LEAVE_FADE_US - FLOW_SPLIT_LEAVE_DELAY_US;
+    age = age > FLOW_SPLIT_LEAVE_DELAY_US ? age - FLOW_SPLIT_LEAVE_DELAY_US : 0;
+    int u = MIN(age, duration) * 256 / duration;
+    int rest = (256 - u) * (256 - u);
+    return ui_scene_present_split(source, -(rows_from * rest / 65536),
+                                  half * rest / 65536);
+}
+
+/* Fruit Company runs the stock page slide: the menu's page moves its
+ * own width in 270 ms, quadratic both ways. The rows and their status bar
+ * move left of home, the pane the same distance to the right. A return that
+ * interrupts the entry starts where the curves meet, `leave_skip` into it. */
+#define FLOW_STOCK_SLIDE_US 270000u
+
+static int flow_stock_offset(uint32_t age, bool back)
+{
+    int u = MIN(age, FLOW_STOCK_SLIDE_US) * 256 / FLOW_STOCK_SLIDE_US;
+    if (back)
+        u = 256 - u;
+    return LCD_WIDTH * u * u / 65536;
+}
+
+/* The path an entry or leave takes, as flow_path records it. */
+static void flow_path_note(bool leave, const struct ui_scene *fade,
+                           bool still_covers)
+{
+    const char *path = !fade ? "cut"
+                     : still_covers && pf_scene_split ? "slide"
+                     : stock_look() && pf_scene_split ? "split" : "fade";
+    const char *why = pf_wps_entry ? "now-playing"
+                    : !fade ? pf_scene_failure
+                    : !stock_look() ? "not-stock-look"
+                    : !still_covers ? "not-fruit-menu"
+                    : !menu_pane_themed() ? "theme-not-split"
+                    : !pf_scene_split ? "no-split-page" : "ok";
+    if (leave)
+    {
+        flow_path.leave = path;
+        flow_path.leave_why = why;
+    }
+    else
+    {
+        flow_path.enter = path;
+        flow_path.enter_why = why;
+    }
+}
+
+/* The stock look enters from a menu without a status bar of its own: the
+ * menu's leaves with its rows, and Cover Flow's drops in from the top with
+ * quadratic ease-out, 100 ms long 363 ms after the rows begin to move.
+ * Fruit Company's is stock's: 90 ms long, 355 ms after, when the caption
+ * shows too. Until it is down, the bar waits in `handle`, taken again
+ * whenever the status bar redraws, and the rows it has not reached show
+ * the ground. A leave stops it where it is. */
+#define BAR_DROP_DELAY_US 363000u
+#define BAR_DROP_US 100000u
+#define FLOW_STOCK_CHROME_US 355000u
+#define FLOW_STOCK_BAR_US 90000u
+static struct {
+    int handle;
+    uint32_t start, length;
+    int rows;           /* the bar's rows on screen */
+    bool stale, frozen;
+} bar_drop;
+
+static void bar_drop_free(void)
+{
+    if (bar_drop.handle > 0)
+        bar_drop.handle = core_free(bar_drop.handle);
+    bar_drop.handle = 0;
+}
+
+/* The status bar has drawn itself over the rows it is held out of. */
+static void bar_drop_take(void)
+{
+    if (bar_drop.handle <= 0)
+        return;
+    pix_t *bar = core_get_data_pinned(bar_drop.handle);
+    memcpy(bar, LCD_BUF, pf_chrome_h * LCD_WIDTH * sizeof(*bar));
+    core_put_data_pinned(bar);
+    bar_drop.stale = true;
+}
+
+static bool bar_drop_hold(void)
+{
+    bar_drop_free();
+    if (pf_chrome_h <= 0)
+        return false;
+    bar_drop.handle = core_alloc_free_space(pf_chrome_h * LCD_WIDTH *
+                                            sizeof(pix_t));
+    if (bar_drop.handle <= 0)
+        return false;
+    sb_update(SCREEN_MAIN, true);
+    bar_drop_take();
+    bar_drop.rows = 0;
+    return true;
+}
+
+static void bar_drop_begin(uint32_t now, bool stock)
+{
+    if (!bar_drop_hold())
+        return;
+    bar_drop.start = now + (stock ? FLOW_STOCK_CHROME_US : BAR_DROP_DELAY_US);
+    bar_drop.length = stock ? FLOW_STOCK_BAR_US : BAR_DROP_US;
+    bar_drop.frozen = false;
+}
+
+/* Stock's return to the menu takes Cover Flow's bar away at once. */
+static void bar_drop_hide(void)
+{
+    if (bar_drop.handle <= 0 && !bar_drop_hold())
+        return;
+    bar_drop.rows = 0;
+    bar_drop.frozen = true;
+    bar_drop.stale = true;
+}
+
+static bool bar_drop_waiting(void)
+{
+    return bar_drop.handle > 0 && !bar_drop.frozen;
+}
+
+static int bar_drop_rows(uint32_t now)
+{
+    if (bar_drop.frozen)
+        return bar_drop.rows;
+    int32_t t = now - bar_drop.start;
+    if (t <= 0)
+        return 0;
+    int u = 256 - (int)(MIN((uint32_t)t, bar_drop.length) * 256 /
+                        bar_drop.length);
+    return pf_chrome_h - pf_chrome_h * u * u / 65536;
+}
+
+/* When the bar next moves. */
+static uint32_t bar_drop_due(uint32_t now)
+{
+    return (int32_t)(now - bar_drop.start) < 0 ? bar_drop.start
+                                                 : ui_clock_start() + ui_frame_period();
+}
+
+static bool bar_drop_owed(uint32_t now)
+{
+    return bar_drop.handle > 0 &&
+           (bar_drop.stale || bar_drop_rows(now) != bar_drop.rows);
+}
+
+/* Lay the bar's rows for `now` into the framebuffer. True when they
+ * changed there. */
+static bool bar_drop_compose(uint32_t now)
+{
+    if (!bar_drop_owed(now))
+        return false;
+    int rows = bar_drop_rows(now);
+    const pix_t *bar = core_get_data_pinned(bar_drop.handle);
+    for (int y = 0; y < pf_chrome_h; y++)
+    {
+        pix_t *row = LCD_BUF + y * LCD_WIDTH;
+        if (y < rows)
+            memcpy(row, bar + (pf_chrome_h - rows + y) * LCD_WIDTH,
+                   LCD_WIDTH * sizeof(*row));
+        else
+            memset16(row, pf_bg_color, LCD_WIDTH);
+    }
+    core_put_data_pinned((void *)bar);
+    bar_drop.rows = rows;
+    bar_drop.stale = false;
+    if (rows == pf_chrome_h && !bar_drop.frozen)
+        bar_drop_free();
+    return true;
+}
+
+/* The album panel puts the whole bar down at once. */
+static void bar_drop_finish(void)
+{
+    if (caption_waits)
+        caption_reveal = USEC_TIMER;
+    if (!bar_drop_waiting())
+        return;
+    bar_drop.start = USEC_TIMER - bar_drop.length;
+    bar_drop_compose(USEC_TIMER);
+    lcd_update_rect(0, 0, LCD_WIDTH, pf_vp_y + pf_chrome_h);
+}
+
 /* The local playlist needs the carousel's scratch arena before WPS can read
  * its art. Retain just the visible textures and wall poses across that handoff. */
 struct playback_texture {
     int album, handle, width, height;
+    bool reflected;     /* its reflection follows its pixels */
 };
 static struct {
     struct playback_texture wall[STOCK_MAX_VISIBLE + 1], art;
@@ -6442,10 +7451,16 @@ static struct {
     int count, album;
     struct ui_rect slot;
     struct album_blur_source source;
-    bool layout_ready;
-    uint32_t return_start;
+    uint32_t action_us, playlist_us;
+    const char *rise_path, *rise_centre;
+    /* Scratch for the cover blend, or the retained controls and their mask
+     * on the return turn. Keep Cover Flow's status bar behind both. */
+    int chrome, bar;
+    struct ui_rect chrome_bounds[WPS_CHROME_EDGES];
+    /* The page visible before the handoff and the reserved rise target. */
+    int sheet, sheet_front;
     pix_t bg;
-    bool pending, from_panel, returning;
+    bool pending, from_panel, returning, sinking, rise_from_play;
 } playback_scene;
 
 static void drop_playback_bitmap(int *handle)
@@ -6460,6 +7475,10 @@ static void release_playback_scene(void)
     for (int i = 0; i < playback_scene.count; i++)
         drop_playback_bitmap(&playback_scene.wall[i].handle);
     drop_playback_bitmap(&playback_scene.art.handle);
+    drop_playback_bitmap(&playback_scene.chrome);
+    drop_playback_bitmap(&playback_scene.bar);
+    drop_playback_bitmap(&playback_scene.sheet);
+    drop_playback_bitmap(&playback_scene.sheet_front);
     memset(&playback_scene, 0, sizeof(playback_scene));
 }
 
@@ -6471,6 +7490,24 @@ static bool playback_panel_return(void)
 bool carousel_wps_present_pending(void)
 {
     return playback_scene.pending;
+}
+
+static bool playback_rise_pending(void)
+{
+    return playback_scene.pending && playback_scene.rise_path;
+}
+
+static void finish_wps_rise(const char *result, const char *reason,
+                            uint32_t prepare_start, uint32_t prepare_us)
+{
+    if (playback_scene.rise_path)
+    {
+        ui_perf_flow_wps_path(playback_scene.rise_path,
+                             playback_scene.rise_centre, result, reason,
+                             prepare_start - playback_scene.action_us,
+                             prepare_us);
+        playback_scene.rise_path = NULL;
+    }
 }
 
 static struct playback_texture *playback_cover(int album)
@@ -6492,7 +7529,10 @@ static void keep_playback_cover(int album)
     int side = MIN(bmp->width, bmp->height);
     if (side <= 0)
         return;
-    int handle = core_alloc_free_space(side * side * sizeof(pix_t));
+    const pix_t *reflection = stock_look() ? slide_reflection(bmp) : NULL;
+    bool reflected = reflection != NULL;
+    int rows = reflected ? reflection_rows(side) : 0;
+    int handle = core_alloc_free_space(side * (side + rows) * sizeof(pix_t));
     if (handle <= 0)
         return;
     pix_t *dst = core_get_data_pinned(handle);
@@ -6500,9 +7540,11 @@ static void keep_playback_cover(int album)
             (bmp->width - side) / 2 * bmp->height + (bmp->height - side) / 2;
     for (int x = 0; x < side; x++)
         memcpy(dst + x * side, src + x * bmp->height, side * sizeof(*dst));
+    if (reflected)
+        memcpy(dst + side * side, reflection, side * rows * sizeof(*dst));
     core_put_data_pinned(dst);
     playback_scene.wall[playback_scene.count++] =
-        (struct playback_texture){album, handle, side, side};
+        (struct playback_texture){album, handle, side, side, reflected};
 }
 
 static struct stock_pose playback_target(struct ui_rect slot)
@@ -6532,7 +7574,8 @@ static void capture_return_art(void)
         for (int y = 0; y < slot.height; y++)
             dst[x * slot.height + y] = src[y * LCD_WIDTH + x];
     core_put_data_pinned(dst);
-    playback_scene.art = (struct playback_texture){0, handle, slot.width, slot.height};
+    playback_scene.art = (struct playback_texture){0, handle, slot.width,
+                                                   slot.height, false};
 }
 
 static void paint_playback_texture(struct stock_pose pose, const struct playback_texture *texture)
@@ -6541,6 +7584,10 @@ static void paint_playback_texture(struct stock_pose pose, const struct playback
         return;
     pix_t *pixels = core_get_data_pinned(texture->handle);
     stock_draw_quad(LCD_BUF, pose, pixels, texture->width, texture->height, texture->height);
+    if (texture->reflected && !stock_back_face(pose))
+        stock_draw_reflection(LCD_BUF, pose,
+                              pixels + texture->width * texture->height,
+                              texture->width);
     core_put_data_pinned(pixels);
 }
 
@@ -6556,7 +7603,7 @@ static void capture_turned_art(void)
     pix_t *dst = core_get_data_pinned(handle);
     native_wps_copy_art(dst, side);
     core_put_data_pinned(dst);
-    playback_scene.art = (struct playback_texture){0, handle, side, side};
+    playback_scene.art = (struct playback_texture){0, handle, side, side, false};
 }
 
 static void paint_return_landing(const struct ui_rect *clip)
@@ -6568,7 +7615,7 @@ static void paint_return_landing(const struct ui_rect *clip)
     core_put_data_pinned((void *)src);
 }
 
-/* The WPS borrows the same texture as the last turn frame. */
+/* The WPS borrows the last turn frame's cover and reflection. */
 static void paint_playback_landing(const struct ui_rect *clip)
 {
     const struct playback_texture *cover = playback_cover(playback_scene.album);
@@ -6577,6 +7624,13 @@ static void paint_playback_landing(const struct ui_rect *clip)
         const pix_t *src = core_get_data_pinned(cover->handle);
         stock_draw_clipped_quad(LCD_BUF, playback_scene.playing, src,
                                 cover->width, cover->height, cover->height, clip);
+        if (cover->reflected)
+        {
+            int rows = reflection_rows(cover->width);
+            stock_draw_part(LCD_BUF, playback_scene.playing,
+                            src + cover->width * cover->height,
+                            cover->width, rows, rows, clip, true);
+        }
         core_put_data_pinned((void *)src);
     }
 }
@@ -6597,6 +7651,8 @@ static void paint_playback_cover(struct stock_pose pose, int album)
         const pix_t *crop = (const pix_t *)(bmp + 1) +
             (bmp->width - side) / 2 * bmp->height + (bmp->height - side) / 2;
         stock_draw_quad(LCD_BUF, pose, crop, side, side, bmp->height);
+        if (stock_look())
+            stock_draw_reflection(LCD_BUF, pose, slide_reflection(bmp), side);
     }
 }
 
@@ -6605,44 +7661,392 @@ static void paint_playback_cover(struct stock_pose pose, int album)
 static void paint_playback_row(struct stock_flow *walls, struct stock_pose centre, uint32_t now)
 {
     int n = stock_sample(walls, now, flow_visible);
-    memset16(LCD_BUF, playback_scene.bg, LCD_WIDTH * LCD_HEIGHT);
+    memset16(LCD_BUF + pf_chrome_h * LCD_WIDTH, playback_scene.bg,
+             LCD_WIDTH * (LCD_HEIGHT - pf_chrome_h));
     for (int i = 0; i < n; i++)
         if (flow_visible[i].album != playback_scene.album)
             paint_playback_cover(flow_visible[i].pose, flow_visible[i].album);
-    struct playback_texture back = {0, panel.back_handle, 256, 256};
+    struct playback_texture back = {0, panel.back_handle, 256, 256, false};
+    /* The way back keeps the cover's own texture, reflection and all, when
+     * the turn left one; the page's art is the fallback. */
     if (stock_back_face(centre))
         paint_playback_texture(centre, &back);
-    else if (playback_scene.art.handle > 0)
+    else if (playback_scene.art.handle > 0 &&
+             !(playback_scene.returning && playback_cover(playback_scene.album)))
         paint_playback_texture(centre, &playback_scene.art);
     else
         paint_playback_cover(centre, playback_scene.album);
 }
 
-/* The WPS moves one screen width over the stationary landing. */
-static void slide_playback_controls(const struct wps_state *incoming, uint32_t start)
+/* Minimum length of the stock controls motion and cover blend. */
+#define CHROME_TURN_FRAMES 10
+#define CHROME_FRAME (LCD_WIDTH * LCD_HEIGHT)
+
+/* `weight` 32nds of the way from `from` to `to`. */
+static inline pix_t chrome_blend(pix_t to, pix_t from, unsigned weight)
+{
+    const uint32_t mask = 0x07e0f81f;
+    uint32_t f = (to | ((uint32_t)to << 16)) & mask;
+    uint32_t b = (from | ((uint32_t)from << 16)) & mask;
+    uint32_t c = (b + (((f - b) * weight) >> 5)) & mask;
+    return c | (c >> 16);
+}
+
+/* How far in, of 32, a fade begun at `start` and lasting `length` is. */
+static unsigned chrome_weight(uint32_t now, uint32_t start, uint32_t length)
+{
+    return MIN(32u, (now - start) * 32 / MAX(length, 1u));
+}
+
+/* Keep the status bar on screen for the frames drawn under it. */
+static bool keep_status_bar(void)
+{
+    size_t rows = pf_chrome_h * LCD_WIDTH;
+    drop_playback_bitmap(&playback_scene.bar);
+    playback_scene.bar = core_alloc_free_space(rows * sizeof(pix_t));
+    if (playback_scene.bar <= 0)
+        return false;
+    pix_t *bar = core_get_data_pinned(playback_scene.bar);
+    memcpy(bar, LCD_BUF, rows * sizeof(pix_t));
+    core_put_data_pinned(bar);
+    return true;
+}
+
+/* Retain the bar and room to blend the two cover projections. */
+static bool chrome_turn_open(void)
+{
+    if (playback_scene.bar <= 0 && !keep_status_bar())
+        return false;
+    playback_scene.chrome = core_alloc_free_space(CHROME_FRAME * sizeof(pix_t));
+    if (playback_scene.chrome <= 0)
+    {
+        drop_playback_bitmap(&playback_scene.bar);
+        return false;
+    }
+    return true;
+}
+
+/* Put back the status bar Cover Flow showed, or the background if none
+ * was kept. */
+static void chrome_restore_bar(void)
+{
+    size_t rows = pf_chrome_h * LCD_WIDTH;
+    if (playback_scene.bar <= 0)
+    {
+        memset16(LCD_BUF, playback_scene.bg, rows);
+        return;
+    }
+    const pix_t *bar = core_get_data_pinned(playback_scene.bar);
+    memcpy(LCD_BUF, bar, rows * sizeof(pix_t));
+    core_put_data_pinned((void *)bar);
+}
+
+/* Blend the approaching cover and reflection beneath the moving controls. */
+static void chrome_turn_in(unsigned hidden, unsigned cover_weight)
+{
+    chrome_restore_bar();
+    if (cover_weight)
+    {
+        pix_t *under = core_get_data_pinned(playback_scene.chrome);
+        memcpy(under, LCD_BUF, CHROME_FRAME * sizeof(pix_t));
+        native_wps_paint_backing();
+        for (int i = 0; i < CHROME_FRAME; i++)
+            if (LCD_BUF[i] != under[i])
+                LCD_BUF[i] = chrome_blend(LCD_BUF[i], under[i], cover_weight);
+        core_put_data_pinned(under);
+    }
+    native_wps_paint_chrome(hidden);
+}
+
+/* Keep the page's chrome drawn over its background alone, and which of its
+ * pixels differ from that background. The screen is left as it was. */
+static bool chrome_turn_capture(void)
+{
+    int handle = core_alloc_free_space(CHROME_FRAME * sizeof(pix_t) +
+                                       CHROME_FRAME / 8);
+    if (handle <= 0)
+        return false;
+    pix_t *chrome = core_get_data_pinned(handle);
+    uint8_t *mask = (uint8_t *)(chrome + CHROME_FRAME);
+    memcpy(chrome, LCD_BUF, CHROME_FRAME * sizeof(pix_t));
+    memset16(LCD_BUF, playback_scene.bg, CHROME_FRAME);
+    native_wps_chrome_bounds(playback_scene.chrome_bounds);
+    native_wps_paint_chrome(0);
+    memset(mask, 0, CHROME_FRAME / 8);
+    for (int i = 0; i < CHROME_FRAME; i++)
+    {
+        pix_t drawn = LCD_BUF[i];
+        LCD_BUF[i] = chrome[i];
+        chrome[i] = drawn;
+        if (drawn != playback_scene.bg)
+            mask[i >> 3] |= 1 << (i & 7);
+    }
+    core_put_data_pinned(chrome);
+    playback_scene.chrome = handle;
+    return true;
+}
+
+/* Translate the retained controls with the same geometry as the live page. */
+static void chrome_turn_out(unsigned hidden)
+{
+    chrome_restore_bar();
+    if (hidden == WPS_CHROME_HIDDEN)
+        return;
+    const pix_t *chrome = core_get_data_pinned(playback_scene.chrome);
+    const uint8_t *mask = (const uint8_t *)(chrome + CHROME_FRAME);
+    for (int edge = 0; edge < WPS_CHROME_EDGES; edge++)
+    {
+        struct ui_rect bounds = playback_scene.chrome_bounds[edge];
+        struct ui_rect pose = native_wps_chrome_pose(bounds, edge, hidden);
+        int dx = pose.x - bounds.x, dy = pose.y - bounds.y;
+        int left = MAX(bounds.x, -dx);
+        int right = MIN(bounds.x + bounds.width, LCD_WIDTH - dx);
+        int top = MAX(bounds.y, -dy);
+        int bottom = MIN(bounds.y + bounds.height, LCD_HEIGHT - dy);
+        for (int y = top; y < bottom; y++)
+            for (int x = left; x < right; x++)
+            {
+                int i = y * LCD_WIDTH + x;
+                if (mask[i >> 3] & (1 << (i & 7)))
+                    LCD_BUF[i + dy * LCD_WIDTH + dx] = chrome[i];
+            }
+    }
+    core_put_data_pinned((void *)chrome);
+}
+
+static unsigned chrome_hidden(uint32_t elapsed, uint32_t duration, bool incoming)
+{
+    unsigned t = MIN(elapsed, duration) * WPS_CHROME_HIDDEN / duration;
+    return incoming ? WPS_CHROME_HIDDEN - t : t;
+}
+
+/* The non-stock controls slide over the stationary landing. */
+static void slide_playback_controls(bool incoming, uint32_t start,
+                                    uint32_t pace_start, unsigned trace)
 {
     if (!native_wps_active() || !lcd_active())
         return;
-    uint32_t elapsed = 0;
+    uint32_t elapsed = incoming ? MIN((uint32_t)USEC_TIMER - start,
+                                     PLAYBACK_SLIDE_US) : 0;
     for (;;)
     {
         unsigned remaining = incoming ? PLAYBACK_SLIDE_US - elapsed : elapsed;
-        unsigned t = remaining * 1024 / PLAYBACK_SLIDE_US;
-        int hidden = (LCD_WIDTH * t * t + (1u << 19)) / (1u << 20);
+        unsigned t = chrome_hidden(remaining, PLAYBACK_SLIDE_US, false);
+        unsigned hidden = (t * t + WPS_CHROME_HIDDEN / 2) / WPS_CHROME_HIDDEN;
+        uint32_t rendering = trace ? USEC_TIMER : 0;
         if (incoming && elapsed == PLAYBACK_SLIDE_US)
-            native_wps_render(incoming, false);
+            native_wps_paint_prepared();
         else
         {
-            if ((incoming || elapsed) && playback_scene.slot.width && hidden < LCD_WIDTH)
+            if (!incoming && elapsed && playback_scene.slot.width &&
+                hidden < WPS_CHROME_HIDDEN)
                 native_wps_pick_up_art();
             native_wps_paint_slide(hidden, playback_scene.bg);
         }
+        uint32_t submitting = trace ? USEC_TIMER : 0;
         lcd_update();
+        if (trace)
+        {
+            ui_perf_note_render(submitting - rendering);
+            ui_perf_note_submit((uint32_t)USEC_TIMER - submitting);
+        }
         if (elapsed == PLAYBACK_SLIDE_US || !lcd_active())
             break;
-        ui_clock_sleep(ui_clock_wait_until(ui_pace_next(&flow_pace, start)));
+        /* The stock look's slide starts from its first frame's refresh. */
+        if (!elapsed && stock_look())
+            pace_start += stock_rebase(&start);
+        if (incoming)
+            ui_clock_sleep_until(flow_pace_next(&wps_pace, pace_start));
+        else
+            ui_clock_sleep(ui_clock_wait_until(flow_pace_next(&flow_pace, pace_start)));
         elapsed = MIN((uint32_t)USEC_TIMER - start, PLAYBACK_SLIDE_US);
     }
+}
+
+/* Whether the track playing belongs to the album `key` names: by the names
+ * id3_get_index() matches, or for a remote album by its title and then its
+ * artwork or artist. */
+static bool album_key_playing(const struct carousel_album_key *key)
+{
+    if (key->remote)
+    {
+        static struct cider_state state;
+        if (!cider_active())
+            return false;
+        cider_snapshot(&state);
+        if (!state.have || strcasecmp(state.album, key->title))
+            return false;
+        return (*key->art && !strcmp(key->art, state.art)) ||
+               (*state.artist && !strcasecmp(key->artist, state.artist));
+    }
+    const struct mp3entry *id3 = !cider_active() && audio_status() ?
+                                 audio_current_track() : NULL;
+    if (!id3)
+        return false;
+    const char *album = id3->album && *id3->album ? id3->album : UNTAGGED;
+    const char *artist = id3->albumartist && *id3->albumartist ?
+                         id3->albumartist :
+                         id3->artist && *id3->artist ? id3->artist : UNTAGGED;
+    return !strcasecmp(album, key->title) &&
+           (!key->shared_title || !strcasecmp(artist, key->artist));
+}
+
+/* Now Playing turns back into the centre cover only when that cover holds
+ * the track playing, or when the turn goes back to the album's tracks. */
+static bool return_turns(void)
+{
+    if (playback_scene.from_panel && wps_handover.model && wps_handover.panel_open)
+        return true;
+    return !wps_handover.model ||
+           (pf_left_key_valid && album_key_playing(&pf_left_key));
+}
+
+static int capture_page(void)
+{
+    int handle = core_alloc_free_space(CHROME_FRAME * sizeof(pix_t));
+    if (handle > 0)
+    {
+        pix_t *page = core_get_data_pinned(handle);
+        memcpy(page, lcd_framebuffer_default.fb_ptr, CHROME_FRAME * sizeof(pix_t));
+        core_put_data_pinned(page);
+    }
+    return handle;
+}
+
+/* Use the vertical entry and exit durations on the half-rate LCD clock. */
+#define WPS_SHEET_FRAMES 18
+
+static bool play_wps_sheet(const pix_t *front, const pix_t *back, bool rising,
+                           uint32_t requested_at)
+{
+    bool held = lcd_updates_held();
+    wps_pace = (struct ui_pace){.half_rate = true};
+    unsigned frames = rising ? WPS_SHEET_FRAMES :
+        ui_theme_motion(UI_MOTION_SHEET_OUT, WPS_SHEET_FRAMES,
+                        WPS_SHEET_FRAMES);
+    struct ui_tween tween = {
+        .from = rising ? LCD_HEIGHT : 0,
+        .to = rising ? 0 : LCD_HEIGHT,
+        .frames = frames,
+        .easing = UI_EASE_QUAD,
+        .ease_in = !rising,
+    };
+    cpu_boost(true);
+    struct ui_motion trace = ui_motion_begin(rising ? "cover-flow-wps-rise" :
+                                            "cover-flow-wps-sink");
+    ui_perf_ready(trace.trace, requested_at);
+    uint32_t start = ui_clock_start();
+    unsigned frame = 0;
+    uint32_t due = ui_pace_next(&wps_pace, start);
+    bool landed = false;
+    while (lcd_active())
+    {
+        uint32_t rendering = (trace.trace || rising) ? USEC_TIMER : 0;
+        if (ultra_flow_on)
+            ultra_sheet_compose(LCD_BUF, back, front, frame, frames, rising);
+        else
+            ui_scene_compose_sheet(LCD_BUF, back, front,
+                                   ui_tween_sample(&tween, frame));
+        uint32_t submitting = (trace.trace || held) ? USEC_TIMER : 0;
+        bool shown = true;
+        if (held)
+        {
+            /* Another scene can hold normal updates. Submit the composed
+             * pixels directly once its outstanding transfer clears. */
+            while (!(shown = lcd_present_scene(LCD_BUF)) && lcd_active() &&
+                   (uint32_t)(USEC_TIMER - submitting) < 2 * ui_frame_period())
+                sleep(1);
+        }
+        else
+            lcd_update();
+        if (trace.trace)
+        {
+            ui_perf_note_render(submitting - rendering);
+            ui_perf_note_submit((uint32_t)USEC_TIMER - submitting);
+        }
+        if (frame >= frames)
+        {
+            landed = shown && lcd_active();
+            break;
+        }
+        if (rising)
+        {
+            uint32_t next_pose = rendering + ui_frame_clock(wps_pace.divisor);
+            if ((int32_t)(due - next_pose) < 0)
+                due = next_pose;
+        }
+        ui_clock_sleep_until(due);
+        /* A late wake delays the rise by a refresh instead of losing poses. */
+        frame = rising ? frame + wps_pace.divisor : ui_pace_frame(&wps_pace);
+        due = ui_pace_next(&wps_pace, start);
+    }
+    ui_motion_end(&trace);
+    cpu_boost(false);
+    return landed;
+}
+
+static bool wps_track_ready(const struct wps_state *state)
+{
+    if (cider_active())
+    {
+        struct cider_status source;
+        cider_status(&source);
+        if (!source.available || source.loading)
+            return false;
+    }
+    const struct mp3entry *track = state->id3;
+    return track && track->path[0];
+}
+
+static void rise_to_playback(struct wps_state *state)
+{
+    playback_scene.pending = false;
+    uint32_t start = USEC_TIMER;
+    uint32_t prepare_us = 0;
+    const char *reason = "lcd-off";
+    bool landed = false;
+    if (lcd_active() && native_wps_active())
+    {
+        bool held = lcd_updates_held();
+        lcd_hold_updates(true);
+        /* Give the first track and Scrim's blur time to reach the page.
+         * The cover layer stays visible even if either worker is late. */
+        long until = current_tick + HZ / 4;
+        native_wps_render(state, false);
+        while (lcd_active() && TIME_BEFORE(current_tick, until) &&
+               (!wps_track_ready(state) || !native_wps_sheet_ready()))
+        {
+            sleep(1);
+            if (cider_active())
+                cider_wps_update(state);
+            else if (!wps_track_ready(state) && audio_status())
+                state->id3 = audio_current_track();
+            native_wps_render(state, false);
+        }
+        lcd_hold_updates(held);
+        reason = !wps_track_ready(state) ? "track-pending" :
+                 !native_wps_sheet_ready() ? "backdrop-pending" :
+                 held ? "scene-held" : "ready";
+        pix_t *back = core_get_data_pinned(playback_scene.sheet);
+        pix_t *front = core_get_data_pinned(playback_scene.sheet_front);
+        memcpy(front, LCD_BUF, CHROME_FRAME * sizeof(*front));
+        prepare_us = (uint32_t)USEC_TIMER - start;
+        landed = play_wps_sheet(front, back, true, playback_scene.action_us);
+        memcpy(LCD_BUF, front, CHROME_FRAME * sizeof(*front));
+        core_put_data_pinned(front);
+        core_put_data_pinned(back);
+        if (!landed)
+        {
+            reason = lcd_active() ? "lcd-busy" : "lcd-off";
+            native_wps_invalidate();
+        }
+    }
+    else if (lcd_active())
+        reason = "wps-unavailable";
+    drop_playback_bitmap(&playback_scene.sheet);
+    drop_playback_bitmap(&playback_scene.sheet_front);
+    finish_wps_rise(landed ? "rise" : prepare_us ? "interrupted" : "skipped",
+                    reason, start, prepare_us);
 }
 
 void carousel_wps_capture_return(uint32_t action_us)
@@ -6650,17 +8054,28 @@ void carousel_wps_capture_return(uint32_t action_us)
     if (flat_view())
         return;
     playback_scene.returning = true;
+    playback_scene.action_us = action_us;
+    bool to_panel = playback_scene.from_panel && wps_handover.panel_open;
+    if (!to_panel && pf_motion_scale && lcd_active())
+    {
+        playback_scene.sinking = !return_turns();
+        drop_playback_bitmap(&playback_scene.sheet);
+        playback_scene.sheet = capture_page();
+        if (playback_scene.sinking)
+            return;
+    }
     native_wps_art_layout(&playback_scene.slot);
     playback_scene.playing = playback_target(playback_scene.slot);
     bool turned = playback_scene.slot.width && native_wps_art_turned();
     if (turned && pf_motion_scale && lcd_active())
         capture_turned_art();
     /* The uncovered cover is the return turn's first frame. */
-    if (turned && playback_scene.art.handle > 0)
+    if (to_panel && turned && playback_scene.art.handle > 0)
         native_wps_set_landing(paint_return_landing);
-    if (pf_motion_scale)
-        slide_playback_controls(NULL, action_us);
-    playback_scene.return_start = USEC_TIMER;
+    bool turn = to_panel && stock_look() && pf_motion_scale &&
+                lcd_active() && native_wps_active() && chrome_turn_capture();
+    if (to_panel && pf_motion_scale && !turn)
+        slide_playback_controls(false, action_us, action_us, 0);
     if (!turned && pf_motion_scale && lcd_active())
         capture_return_art();
 }
@@ -6675,63 +8090,126 @@ static struct stock_flip playback_turn(void)
     return flip;
 }
 
-void carousel_wps_present(const struct wps_state *state)
+void carousel_wps_note_playlist(uint32_t elapsed, bool started)
 {
+    playback_scene.playlist_us = elapsed;
+    if (!started)
+        finish_wps_rise("skipped", "local-play-failed", USEC_TIMER, 0);
+}
+
+void carousel_wps_present(struct wps_state *state)
+{
+    if (playback_rise_pending())
+    {
+        rise_to_playback(state);
+        return;
+    }
     playback_scene.pending = false;
+    if (!lcd_active())
+        return;
+
+    bool animate = pf_motion_scale && native_wps_active();
+    const char *name = playback_scene.from_panel ? "cover-panel-wps" : "cover-flow-wps";
+    uint32_t setup = USEC_TIMER;
+    cpu_boost(true);
+    if (!animate)
+    {
+        struct ui_motion trace = ui_motion_begin(name);
+        native_wps_render(state, true);
+        ui_motion_end(&trace);
+        cpu_boost(false);
+        return;
+    }
+
+    bool turn = stock_look() && chrome_turn_open();
     native_wps_paint_handoff(state, &playback_scene.source);
     const char *bitmap_state = native_wps_has_art() ? "ready" : "not-painted";
     char route = playback_scene.from_panel ? 'C' : 'D';
-    if (!lcd_active())
-        return;
-    struct stock_flip flip = playback_turn();
-    uint32_t start = flip.start_us, now = USEC_TIMER;
-    struct stock_pose initial = flip.target;
-    uint32_t blend_start = 0, blend_us = 0;
+
+    struct ui_rect measured;
     const char *reason = playback_scene.slot.width ? "configured-slot" :
                                                      "theme-no-art-slot";
-    cpu_boost(true);
+    if (native_wps_art_layout(&measured))
+    {
+        playback_scene.slot = measured;
+        playback_scene.playing = playback_target(measured);
+        reason = measured.width ? "page-slot" : "theme-no-art-slot";
+    }
+    bool finish_stock_cover = stock_look() && playback_scene.from_panel &&
+                              native_wps_art_turned() && !cider_active();
+    const struct playback_texture *cover = playback_cover(playback_scene.album);
+    bool art_prepared = false;
+    struct ui_motion trace = ui_motion_begin(name);
+    ui_perf_ready(trace.trace, playback_scene.action_us);
+    /* The playlist and the first WPS paint can both touch cold storage. The
+     * complete turn starts after both, for all themes. */
+    playback_scene.walls.start_us = ui_clock_start();
+    struct stock_flip flip = playback_turn();
+    uint32_t start = flip.start_us, now = USEC_TIMER;
+    memset(&wps_pace, 0, sizeof(wps_pace));
+    flow_pace_next(&wps_pace, start);
+    uint32_t turn_us = flip.delay + flip.duration;
+    uint32_t fade_us = MAX(turn_us - MIN(now - start, turn_us),
+                           CHROME_TURN_FRAMES * ui_frame_period());
+    uint32_t fade_start = now;
+    uint32_t setup_us = now - setup;
     for (;;)
     {
-        if (!playback_scene.layout_ready && native_wps_active())
+        uint32_t rendering = trace.trace ? USEC_TIMER : 0;
+        bool landed = stock_flip_done(&flip, now);
+        bool moving = turn && native_wps_active();
+        unsigned weight = moving ? chrome_weight(now, fade_start, fade_us) : 0;
+        landed &= !moving || weight == 32;
+        /* The last quarter blends between the two cover projections. */
+        unsigned cover_weight = finish_stock_cover && weight > 24 ?
+                                (weight - 24) * 4 : 0;
+        if (finish_stock_cover && !art_prepared && (cover_weight || landed))
         {
-            struct ui_rect measured;
-            playback_scene.layout_ready = native_wps_art_layout(&measured);
-            if (playback_scene.layout_ready)
-            {
-                if (memcmp(&measured, &playback_scene.slot, sizeof(measured)))
-                {
-                    playback_scene.slot = measured;
-                    playback_scene.playing = playback_target(measured);
-                    uint32_t left = flip.duration - MIN(now - start, flip.duration);
-                    blend_start = now;
-                    blend_us = MAX(left, 150000u);
-                    reason = measured.width ? "late-page-slot" : "late-page-no-slot";
-                }
-                else
-                    reason = measured.width ? "page-slot" : "theme-no-art-slot";
-            }
+            native_wps_prepare_turn_art(cover ? cover->handle : 0,
+                                        cover ? cover->width : 0);
+            art_prepared = true;
         }
-        if (blend_us)
-            flip.target = stock_pose_lerp(initial, playback_scene.playing,
-                          stock_target_progress(now - blend_start, blend_us));
-        paint_playback_row(&playback_scene.walls, stock_flip_pose(&flip, now), now);
-        bool landed = stock_flip_done(&flip, now) &&
-                      (!blend_us || now - blend_start >= blend_us);
+        if (moving && landed)
+        {
+            if (cover && !finish_stock_cover)
+                native_wps_set_landing(paint_playback_landing);
+            native_wps_paint_prepared();
+        }
+        else
+        {
+            paint_playback_row(&playback_scene.walls,
+                               stock_flip_pose(&flip, now), now);
+            if (moving)
+                chrome_turn_in(chrome_hidden(now - fade_start, fade_us, true),
+                               cover_weight);
+        }
+        uint32_t submitting = trace.trace ? USEC_TIMER : 0;
         lcd_update();
+        if (trace.trace)
+        {
+            ui_perf_note_render(submitting - rendering);
+            ui_perf_note_submit((uint32_t)USEC_TIMER - submitting);
+        }
         if (landed || !lcd_active())
             break;
-        ui_clock_sleep(ui_clock_wait_until(ui_pace_next(&flow_pace, start)));
+        ui_clock_sleep_until(flow_pace_next(&wps_pace, start));
         now = USEC_TIMER;
     }
-    if (native_wps_active() && lcd_active())
+    if (!turn && native_wps_active() && lcd_active())
     {
         uint32_t landed_at = USEC_TIMER;
         if (playback_cover(playback_scene.album))
             native_wps_set_landing(paint_playback_landing);
-        slide_playback_controls(state, landed_at);
+        /* Keep the slide on the turn's presentation clock. */
+        ui_clock_sleep_until(flow_pace_next(&wps_pace, start));
+        slide_playback_controls(true, landed_at, start, trace.trace);
     }
+    drop_playback_bitmap(&playback_scene.chrome);
     cpu_boost(false);
-    ui_perf_wps_target(route, &playback_scene.slot, reason, bitmap_state);
+    ui_motion_end(&trace);
+    ui_perf_wps_target(route, &playback_scene.slot, reason, bitmap_state,
+                       setup - playback_scene.action_us, playback_scene.playlist_us,
+                       setup_us);
 }
 
 /* Rebuild the back from the live panel after playback has changed the theme
@@ -6750,11 +8228,75 @@ static void refresh_return_panel(void)
     panel.blur_generation = album_blur_generation();
 }
 
+/* A new key ends the turn back; the release of the one that began it
+ * does not. */
+static bool return_interrupted(void)
+{
+#if (defined(HAVE_USB_PODLINK) || (defined(SIMULATOR) && defined(IPOD_6G))) \
+    && !defined(BOOTLOADER)
+    return button_queue_wait_pending(TIMEOUT_NOBLOCK);
+#else
+    return !button_queue_empty();
+#endif
+}
+
+/* Give the decoder a short head start while Now Playing is still visible. */
+static void wait_for_return_covers(void)
+{
+    long until = current_tick + HZ / 8;
+    while (!restored_covers_ready() && TIME_BEFORE(current_tick, until) &&
+           !return_interrupted())
+        sleep(1);
+}
+
+static void paint_resting_covers(uint32_t now)
+{
+    struct carousel_frame paint = {0};
+    carousel_frame_init(&paint);
+    buf_ctx_lock();
+    lcd_set_viewport(&pf_vp);
+    coverflow_place(now);
+    carousel_paint(&paint, true, true, true, 0, pf_height);
+    buf_ctx_unlock();
+}
+
+static void sink_to_covers(void)
+{
+    show_carousel_entry();
+    if (playback_scene.sheet <= 0 || !lcd_active())
+        return;
+    wait_for_return_covers();
+    uint32_t now = USEC_TIMER;
+    stock_init(&flow_row, number_of_slides, center_index, now, false);
+    paint_resting_covers(now);
+    if (pf_chrome_h > 0)
+        sb_update(SCREEN_MAIN, true);
+    int covers = capture_page();
+    if (covers > 0)
+    {
+        pix_t *front = core_get_data_pinned(playback_scene.sheet);
+        pix_t *back = core_get_data_pinned(covers);
+        play_wps_sheet(front, back, false, playback_scene.action_us);
+        core_put_data_pinned(back);
+        core_put_data_pinned(front);
+    }
+    else
+        lcd_update();
+    drop_playback_bitmap(&covers);
+}
+
 static void return_from_playback(void)
 {
     bool to_panel = playback_scene.from_panel && panel.live;
     playback_scene.album = center_index;
     playback_scene.bg = pf_bg_color;
+    if (playback_scene.sinking && !to_panel)
+    {
+        sink_to_covers();
+        set_current_slide(center_index);
+        release_playback_scene();
+        return;
+    }
     struct stock_flip flip;
     if (to_panel)
     {
@@ -6764,7 +8306,20 @@ static void return_from_playback(void)
         panel.back_ready = false;
         flow_row = playback_scene.walls;
     }
-    uint32_t start = playback_scene.return_start, now = USEC_TIMER;
+    show_carousel_entry();
+    if (!to_panel && pf_motion_scale && lcd_active())
+    {
+        wait_for_return_covers();
+        buf_ctx_lock();
+        keep_playback_cover(center_index);
+        buf_ctx_unlock();
+        if (pf_chrome_h > 0)
+        {
+            sb_update(SCREEN_MAIN, true);
+            keep_status_bar();
+        }
+    }
+    uint32_t start = ui_clock_start(), now = start;
     if (to_panel)
     {
         stock_reverse_walls(&flow_row, start);
@@ -6776,12 +8331,22 @@ static void return_from_playback(void)
         stock_flip_start(&flip, STOCK_FROM_PLAYING, playback_scene.playing, start);
         flip.start = playback_scene.playing;
     }
-    show_carousel_entry();
-    if (pf_motion_scale && lcd_active() && flow_row.count)
+    uint32_t fade_us = to_panel
+        ? MAX(flip.delay + flip.duration, CHROME_TURN_FRAMES * ui_frame_period())
+        : flip.delay;
+    if (pf_motion_scale && lcd_active() && flow_row.count &&
+        (to_panel || playback_scene.sheet > 0))
     {
+        cpu_boost(true);
+        struct ui_motion trace = ui_motion_begin(to_panel ? "wps-cover-panel" :
+                                                  "wps-cover-flow-turn");
+        wps_pace = (struct ui_pace){.half_rate = true};
+        uint32_t due = ui_pace_next(&wps_pace, start);
         for (;;)
         {
+            uint32_t rendering = trace.trace ? USEC_TIMER : 0;
             bool landed = stock_flip_done(&flip, now) && !stock_animating(&flow_row, now);
+            unsigned weight = 32 - chrome_weight(now, start, fade_us);
             struct stock_pose current = stock_flip_pose(&flip, now);
             if (to_panel && stock_back_face(current) &&
                 (!panel.back_ready || (!panel.have_blur &&
@@ -6789,30 +8354,68 @@ static void return_from_playback(void)
                 refresh_return_panel();
             if (landed && to_panel)
             {
-                /* BACK has native panel scale. Use the live painter for
-                 * this endpoint, including the current playing marker. */
                 set_current_slide(center_index);
                 draw_album_flip(false);
+            }
+            else if (landed)
+            {
+                stock_init(&flow_row, number_of_slides, center_index, now, false);
+                paint_resting_covers(now);
             }
             else
             {
                 buf_ctx_lock();
                 paint_playback_row(&flow_row, current, now);
                 buf_ctx_unlock();
-                if (!to_panel)
-                    model->draw_text();
             }
-            if (landed)
+            if (to_panel && playback_scene.chrome > 0)
+                chrome_turn_out(chrome_hidden(now - start, fade_us, false));
+            if (!to_panel)
             {
-                lcd_update();
-                break;
+                if (pf_chrome_h > 0)
+                    chrome_restore_bar();
+                if (weight && playback_scene.sheet > 0)
+                {
+                    const pix_t *page = core_get_data_pinned(playback_scene.sheet);
+                    /* The title belongs to one page at a time. */
+                    size_t chrome = pf_chrome_h * LCD_WIDTH;
+                    if (chrome)
+                        memcpy(LCD_BUF, page, chrome * sizeof(*page));
+                    for (size_t i = chrome; i < CHROME_FRAME; i++)
+                        if (LCD_BUF[i] != page[i])
+                            LCD_BUF[i] = chrome_blend(page[i], LCD_BUF[i], weight);
+                    core_put_data_pinned((void *)page);
+                }
+                else if (!landed)
+                {
+                    uint32_t caption = trace.trace ? USEC_TIMER : 0;
+                    model->draw_text();
+                    if (trace.trace)
+                    {
+                        const uint32_t stages[UI_COVER_STAGE_COUNT] = {0};
+                        ui_perf_note_cover_work(0, 0, USEC_TIMER - caption, stages);
+                        ui_perf_note_rects(UI_PERF_ART | UI_PERF_CAPTION,
+                                           LCD_HEIGHT, pf_text_h);
+                    }
+                }
             }
+            uint32_t submitting = trace.trace ? USEC_TIMER : 0;
             lcd_update();
-            ui_clock_sleep(ui_clock_wait_until(ui_pace_next(&flow_pace, start)));
-            now = USEC_TIMER;
-            if (!lcd_active() || !button_queue_empty())
+            if (trace.trace)
+            {
+                ui_perf_note_render(submitting - rendering);
+                ui_perf_note_submit((uint32_t)USEC_TIMER - submitting);
+            }
+            if (landed || !lcd_active())
+                break;
+            ui_clock_sleep_until(due);
+            now = start + ui_frame_clock(ui_pace_frame(&wps_pace));
+            due = ui_pace_next(&wps_pace, start);
+            if (return_interrupted())
                 break;
         }
+        ui_motion_end(&trace);
+        cpu_boost(false);
     }
     set_current_slide(center_index);
     if (to_panel)
@@ -6823,10 +8426,10 @@ static void return_from_playback(void)
     release_playback_scene();
 }
 
-/* Local playback acquires the carousel scratch arena after this first frame. */
+/* Retain the covers and back before releasing the carousel scratch arena. */
 static void prepare_playback_turn(int album, bool from_panel, uint32_t action_us)
 {
-    playback_scene.layout_ready = native_wps_art_layout(&playback_scene.slot);
+    native_wps_art_layout(&playback_scene.slot);
     playback_scene.playing = playback_target(playback_scene.slot);
     playback_scene.album = album;
     playback_scene.source = panel_blur_source(album);
@@ -6835,6 +8438,10 @@ static void prepare_playback_turn(int album, bool from_panel, uint32_t action_us
                                          stock_scroll_progress(&flow_row, action_us)).pose;
     playback_scene.walls = flow_row;
     stock_leave_to_playing(&playback_scene.walls, action_us);
+    /* The bar Cover Flow shows now: by the WPS's first frame the screen
+     * holds the one under it. */
+    if (pf_chrome_h > 0)
+        keep_status_bar();
     buf_ctx_lock();
     keep_playback_cover(album);
     for (int i = 0; i < playback_scene.walls.length; i++)
@@ -6844,63 +8451,68 @@ static void prepare_playback_turn(int album, bool from_panel, uint32_t action_us
     buf_ctx_unlock();
 }
 
-static int stock_to_wps(int album, bool from_panel, int destination, uint32_t action_us)
+static int album_to_wps(int album, bool from_panel, int destination, uint32_t action_us)
 {
     if (destination != CAROUSEL_PLAY_ALBUM && destination != GO_TO_WPS &&
         destination != CAROUSEL_PLAY_PENDING)
         return destination;
-    release_playback_scene();
-    playback_scene.from_panel = from_panel;
-    bool animate = pf_motion_scale && lcd_active();
-    struct stock_flip flip;
-    if (animate)
+    if (flat_view() && destination != CAROUSEL_PLAY_PENDING)
+        return destination;
+    if (from_panel)
     {
-        prepare_playback_turn(album, from_panel, action_us);
-        flip = playback_turn();
+        release_playback_scene();
+        playback_scene.from_panel = true;
+        playback_scene.action_us = action_us;
     }
-    bool landed = false;
-    for (;;)
+    while (destination == CAROUSEL_PLAY_PENDING)
     {
-        uint32_t now = USEC_TIMER;
-        if (animate && !landed && lcd_active())
-        {
-            paint_playback_row(&playback_scene.walls, stock_flip_pose(&flip, now), now);
-            lcd_update();
-            landed = stock_flip_done(&flip, now);
-        }
-        if (destination != CAROUSEL_PLAY_PENDING)
-            break;
         int status = model->panel_play_status();
         if (status > 0)
-        {
             destination = GO_TO_WPS;
-            break;
-        }
-        if (status < 0)
+        else if (status < 0)
         {
             if (from_panel)
                 panel.play_failed = panel.dirty = true;
+            finish_wps_rise("skipped", "remote-play-failed", USEC_TIMER, 0);
             release_playback_scene();
             return CAROUSEL_MENU_STAY;
         }
-        int wait = animate && !landed && lcd_active() ?
-                   frame_wait(ui_pace_next(&flow_pace, action_us)) : MAX(1, HZ / 20);
-        if (default_event_handler(get_custom_action(CONTEXT_PLUGIN, wait, get_context_map))
-                == SYS_USB_CONNECTED)
+        else if (default_event_handler(get_custom_action(CONTEXT_PLUGIN,
+                     MAX(1, HZ / 20), get_context_map)) == SYS_USB_CONNECTED)
         {
+            finish_wps_rise("skipped", "usb-connected", USEC_TIMER, 0);
             release_playback_scene();
             return GO_TO_ROOT;
         }
     }
-    if (animate)
+    if (from_panel)
     {
+        if (pf_motion_scale && lcd_active() && !flat_view())
+            prepare_playback_turn(album, true, USEC_TIMER);
         move_center(album);
         playback_scene.pending = true;
     }
     return destination;
 }
 
-static int album_covers_loop(unsigned *trace, bool restored_pixels)
+static void request_wps_rise(const char *path, bool play, uint32_t action_us)
+{
+    release_playback_scene();
+    playback_scene.rise_path = path;
+    playback_scene.rise_centre = "unknown";
+    playback_scene.rise_from_play = play;
+    playback_scene.action_us = action_us;
+    if (play && ui_perf_enabled() && model->album_key)
+    {
+        static struct carousel_album_key key;
+        if (model->album_key(center_index, &key))
+            playback_scene.rise_centre = album_key_playing(&key) ? "same" :
+                (audio_status() || cider_active()) ? "different" : "none";
+    }
+}
+
+static int album_covers_loop(struct ui_motion *trace, bool restored_pixels,
+                            bool after_wps)
 {
     int ret;
     int button;
@@ -6957,9 +8569,19 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
     struct ui_scene *fade = NULL;
     uint32_t fade_start = 0;
     unsigned opacity = 256, leave_from = 256;
+    /* How far the rows were from home when the leave began. */
+    int leave_rows = MENU_PANE_X;
+    /* Fruit Company keeps the covers still on the way in and out, and
+     * slides its split menus as stock does; a return that interrupts the
+     * entry is `leave_skip` into stock's return. */
+    bool still_covers = false, stock_slide = false;
+    uint32_t leave_skip = 0;
+    pf_caption_hidden = caption_waits = false;
+    flow_path.enter = flow_path.leave = "none";
+    flow_path.enter_why = flow_path.leave_why = "-";
     int leave_result = GO_TO_PREVIOUS;
     unsigned int seen_slides_loaded = pf_slides_loaded;
-    long boost_until = current_tick + HZ;
+    long boost_until = current_tick + ui_idle_cover_boost_tail();
     int spoken_index = -1;
     long speak_due = 0;         /* when the slide at rest is said; 0 none */
     long provider_at = current_tick;
@@ -6967,6 +8589,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
     int blur_index = -1;
     unsigned blur_slide_revision = 0, blur_art_revision = 0, blur_theme_revision = 0;
     bool first_frame = true, panel_waiting = false, panel_settled = false;
+    bool reopening = false;
     long request_panel_at = current_tick;
     int requested_center = -1;
     long loader_retry = current_tick + HZ;
@@ -6985,7 +8608,19 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
          * the centre slide included: it is the one being looked at, and the
          * loader reloads it first. */
         unsigned art_generation = art_cache_generation();
-        if (art_seen_generation != art_generation && !art_cache_is_busy())
+        if (ultra_flow_sync())
+        {
+            /* Every reflection was built for the other look. */
+            flow_row.spring = ultra_flow_on;
+            art_seen_generation = ~art_generation;
+            buf_ctx_lock();
+            struct dim *placeholder = get_slide(empty_slide_hid);
+            if (placeholder)
+                prepare_reflection(placeholder);
+            buf_ctx_unlock();
+        }
+        if (art_seen_generation != art_generation && pf_state == pf_idle &&
+            !fade && !art_cache_is_busy())
         {
             buf_ctx_lock();
             free_all_slide_prio(-1);
@@ -7022,7 +8657,9 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             timeout = 1;
         else if (!dark && panel.live)
         {
-            if (panel.moving || (!flat_view() && stock_animating(&flow_row, USEC_TIMER)) ||
+            if (panel.opening)
+                timeout = MAX(0, panel.next_read - current_tick);
+            else if (panel.moving || (!flat_view() && stock_animating(&flow_row, USEC_TIMER)) ||
                 (panel.scroll_frames && panel.position == FLIP_OPEN))
                 timeout = frame_wait(panel.due);
             else
@@ -7035,7 +8672,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                                   MAX(1, panel.marquee_start - current_tick));
             }
         }
-        else if (!dark && (pf_state == pf_scrolling || art_owed ||
+        else if (!dark && (pf_state == pf_scrolling || fade || art_owed ||
                            caption_owed || caption_flush_owed))
         {
             /* There is a frame coming, so wait for its deadline rather than
@@ -7046,7 +8683,8 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             timeout = frame_wait(due);
         }
         else
-            timeout = (quiescent || dark) ? HZ/2 : HZ/16;
+            timeout = ui_idle_cover_timeout((quiescent || dark) ? HZ/2 : HZ/16,
+                                            boost_until, pf_boosted);
 
         if (speak_due)
         {
@@ -7058,6 +8696,16 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
         if (panel_waiting)
             timeout = timeout == TIMEOUT_BLOCK ? MAX(1, HZ / 25)
                                                : MIN(timeout, MAX(1, HZ / 25));
+        if (!dark && !panel.live && bar_drop_waiting())
+        {
+            int wait = COVER_CHROME_WAIT(bar_drop_due(USEC_TIMER));
+            timeout = timeout == TIMEOUT_BLOCK ? wait : MIN(timeout, wait);
+        }
+        if (!dark && caption_waits)
+        {
+            int wait = COVER_CHROME_WAIT(caption_reveal);
+            timeout = timeout == TIMEOUT_BLOCK ? wait : MIN(timeout, wait);
+        }
         if (font_prefetch_busy())
             timeout = timeout == TIMEOUT_BLOCK ? 1 : MIN(timeout, 1);
         bool inherited_inhibit = ui_flush_inhibited();
@@ -7065,7 +8713,14 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
         if (first_frame)
             button = ACTION_NONE;
         else
-            button = get_custom_action(CONTEXT_PLUGIN, timeout, get_context_map);
+        {
+            int context = CONTEXT_PLUGIN;
+            if (!panel.live && model->play_album)
+                context |= CONTEXT_CUSTOM;
+            if (!flat_view() && !panel.live && !leaving)
+                context |= CONTEXT_WHEEL_DETENTS;
+            button = get_custom_action(context, timeout, get_context_map);
+        }
         uint32_t action_us = USEC_TIMER;
         first_frame = false;
         ui_inhibit_flush(inherited_inhibit);
@@ -7081,7 +8736,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             }
         }
         /* A hold of Play from now on is the random spin */
-        if (!(button_status() & BUTTON_PLAY))
+        if (!ui_wheel_navigation() && !(button_status() & BUTTON_PLAY))
             button_set_sw_poweroff_state(false);
 
         if (model->tick && (!panel.live || !TIME_BEFORE(current_tick, provider_at)))
@@ -7149,12 +8804,35 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
         if (!flat_view() && (pf_entry_prepared || (pf_wps_entry && !pf_shown)))
         {
             show_carousel_entry();
+            flow_path.enter = "cut";
+            flow_path.enter_why = !pf_motion_scale ? "motion-off" : "panel-open";
             if (pf_motion_scale && !panel.live)
             {
+                if (!pf_wps_entry)
+                {
+                    *trace = ui_motion_begin("cover-flow-entry");
+                    ui_perf_ready(trace->trace, pf_entry_requested);
+                    trace_attempted = true;
+                }
                 fade_start = USEC_TIMER;
                 fade = !pf_wps_entry && entry_source->backdrop_handle > 0 ? entry_source : NULL;
                 opacity = fade ? 0 : 256;
-                stock_enter(&flow_row, number_of_slides, center_index, fade_start, pf_wps_entry);
+                still_covers = !pf_wps_entry && stock_look() && fruit_menu_active();
+                if (still_covers && ultra_flow_on)
+                    stock_ultra_enter(&flow_row, number_of_slides, center_index,
+                                      fade_start);
+                else if (still_covers)
+                    stock_init(&flow_row, number_of_slides, center_index,
+                               fade_start, false);
+                else
+                    stock_enter(&flow_row, number_of_slides, center_index,
+                                fade_start, pf_wps_entry);
+                stock_slide = still_covers && fade && pf_scene_split;
+                flow_path_note(false, fade, still_covers);
+                if (fade && stock_look() && pf_scene_split)
+                    bar_drop_begin(fade_start, stock_slide);
+                pf_caption_hidden = caption_waits = stock_slide;
+                caption_reveal = fade_start + FLOW_STOCK_CHROME_US;
                 step = 1;
                 pf_state = pf_scrolling;
             }
@@ -7166,7 +8844,12 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             remembered_index = center_index;
         }
 
-        if (model->panel_request)
+        /* Remote track and blur prefetch can block frame delivery after
+         * the covers settle. Wait until the split entry's chrome lands. */
+        bool defer_prefetch = model->external && !dark && !leaving &&
+                              !panel.live &&
+                              (bar_drop_waiting() || caption_waits);
+        if (model->panel_request && !defer_prefetch)
         {
             if (pf_state == pf_idle && (requested_center != center_index ||
                 !panel_settled || !TIME_BEFORE(current_tick, request_panel_at)))
@@ -7186,7 +8869,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             panel_waiting = panel_cache_pump();
         }
 
-        if (model->panel_request && pf_state == pf_idle &&
+        if (model->panel_request && !defer_prefetch && pf_state == pf_idle &&
             (blur_index != center_index || blur_slide_revision != pf_slides_loaded ||
              blur_art_revision != art_cache_generation() ||
              blur_theme_revision != ui_theme_generation()))
@@ -7215,8 +8898,11 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
 
             for (i = 0; i < n; i++)
             {
+                if (dirty[i].y < pf_vp_y + pf_chrome_h)
+                    bar_drop_take();
+                /* The stock look's status bar is no part of the covers'. */
                 if (dirty[i].y < pf_vp_y + pf_height
-                    && dirty[i].y + dirty[i].h > pf_vp_y)
+                    && dirty[i].y + dirty[i].h > pf_vp_y + pf_chrome_h)
                 {
                     /* It could have painted anywhere in the viewport, not just
                      * over the covers, so the whole of it has to be laid down
@@ -7235,13 +8921,32 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             }
         }
 
+        /* While the worker prepares the page, Menu cancels the request and
+         * the wheel can immediately move on to another album. */
+        if (panel.opening)
+        {
+            switch (button)
+            {
+            case PF_BACK:
+            case PF_QUIT:
+                button = ACTION_NONE;
+                /* Fall through. */
+            case PF_NEXT:
+            case PF_NEXT_REPEAT:
+            case PF_PREV:
+            case PF_PREV_REPEAT:
+                close_album_panel();
+                break;
+            }
+        }
         if (panel.live && agents_nav_pending() == AGENTS_NAV_NONE)
         {
-            int result = album_panel_action(button);
+            bar_drop_finish();
+            int result = panel.opening ? CAROUSEL_MENU_STAY :
+                         album_panel_action(button);
             if (result != CAROUSEL_MENU_STAY)
             {
-                if (!flat_view())
-                    result = stock_to_wps(center_index, true, result, action_us);
+                result = album_to_wps(center_index, true, result, action_us);
                 if (result != CAROUSEL_MENU_STAY)
                     return result;
             }
@@ -7249,7 +8954,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             {
                 int status = model->panel_play_status();
                 if (status > 0)
-                    return flat_view() ? GO_TO_WPS : stock_to_wps(center_index, true, GO_TO_WPS, action_us);
+                    return album_to_wps(center_index, true, GO_TO_WPS, action_us);
                 if (status < 0)
                 {
                     panel.play_pending = false;
@@ -7258,7 +8963,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                 }
             }
             if (!dark && (panel.moving || panel.dirty))
-                boost_until = current_tick + HZ;
+                boost_until = current_tick + ui_idle_cover_boost_tail();
             if (TIME_BEFORE(current_tick, boost_until) != pf_boosted)
             {
                 pf_boosted = !pf_boosted;
@@ -7274,6 +8979,8 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             font_prefetch_begin();
             step_album_flip();
             font_prefetch_end();
+            if (!panel.live)
+                reopening = true;
             switch (button)
             {
             case PF_WPS:
@@ -7307,22 +9014,43 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
         int old_target = target;
         switch (button)
         {
+        case PF_KEY_PREV:
+        case PF_KEY_NEXT:
+            cover_key_step(button == PF_KEY_NEXT ? 1 : -1);
+            reopening = false;
+            art_owed = true;
+            button = ACTION_NONE;
+            break;
         case PF_NEXT:
         case PF_NEXT_REPEAT:
             show_next_slide();
+            reopening = false;
             art_owed = true;
             button = ACTION_NONE;
             break;
         case PF_PREV:
         case PF_PREV_REPEAT:
             show_previous_slide();
+            reopening = false;
             art_owed = true;
             button = ACTION_NONE;
             break;
         }
 
-        if (profile_input && old_target != target && pf_state == pf_scrolling)
-            target_changes++;
+        if (old_target != target && pf_state == pf_scrolling)
+        {
+            if (trace_attempted)
+                ui_motion_renew(trace);
+            else if (!dark && !fade)
+            {
+                *trace = ui_motion_begin(model->motion_trace ?: "cover-flow");
+                trace_attempted = true;
+                transfers = (struct ui_perf_transfers){0};
+                deferred_rows = 0;
+            }
+            if (profile_input)
+                target_changes++;
+        }
 
         /* Said where the row comes to rest, not at every slide it passes:
          * once it has stayed there for TALK_SETTLE. */
@@ -7360,7 +9088,13 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             caption_owed = true;
         }
 
-        if (pf_state == pf_scrolling || fade)
+        if (caption_waits && (int32_t)(USEC_TIMER - caption_reveal) >= 0)
+        {
+            pf_caption_hidden = caption_waits = false;
+            caption_owed = true;
+        }
+        if (pf_state == pf_scrolling ||
+            (!stock_slide && (fade || bar_drop_owed(USEC_TIMER))))
             art_owed = true;
 
         if (seen_slides_loaded != pf_slides_loaded)
@@ -7402,20 +9136,17 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
          * Moving covers present on flow_pace's deadlines: one frame a panel
          * refresh while a frame fits in one, otherwise every second refresh.
          * Any other change draws at the next refresh at most. */
-        /* Boosted while there is drawing to do and for a second after, so a
-         * caption step or a slide arriving does not switch the clock each
-         * time; an idle screen gives the boost back. */
+        /* Keep the boost through the frame and across adjacent paint work. */
         dark = !lcd_active();
         bool motion = !dark && (pf_state == pf_scrolling || fade);
         if (!motion && trace_attempted)
         {
-            ui_perf_end(*trace);
-            *trace = 0;
+            ui_motion_end(trace);
             trace_attempted = false;
         }
         if (!dark && (pf_state == pf_scrolling || art_owed || caption_owed
                       || caption_scrolling))
-            boost_until = current_tick + HZ;
+            boost_until = current_tick + ui_idle_cover_boost_tail();
         if (TIME_BEFORE(current_tick, boost_until) != pf_boosted)
         {
             pf_boosted = !pf_boosted;
@@ -7438,7 +9169,8 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             caption_wake = false;
         bool finish_caption = caption_owed && caption_flush_owed && caption_pixels >=
                               (caption_right - caption_left) * (caption_flush_end - caption_flush_top);
-        if (!fade && motion && !flat_view() && !dispatch_first && caption_flush_owed &&
+        if (!fade && motion && !flat_view() && !stock_look() && !dispatch_first &&
+            caption_flush_owed &&
             caption_pixels > 0 && (!caption_stage_busy(NULL) ||
             ((finish_caption || deferred_frames >= 2) && frame_due(flow_due))))
         {
@@ -7447,7 +9179,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
              * a sustained queue may defer it for one art frame. */
             deferred_rows += stage_caption(caption_left, caption_right, &caption_flush_top,
                                            caption_flush_end, caption_pixels,
-                                           *trace ? &transfers : NULL);
+                                           trace->trace ? &transfers : NULL);
             caption_flush_owed = caption_flush_top < caption_flush_end;
             caption_pixels = 0;
             caption_wake = false;
@@ -7459,36 +9191,41 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             /* The caption painted with the last covers, on its own deadline.
              * The covers wait for the next one. */
             int rows = caption_flush_end - caption_flush_top;
-            uint32_t submitting = *trace ? USEC_TIMER : 0;
+            uint32_t submitting = trace->trace ? USEC_TIMER : 0;
             lcd_update_rect(caption_left, caption_flush_top, caption_right - caption_left, rows);
             caption_flush_owed = false;
             caption_pixels = deferred_frames = deferred_rows = 0;
             caption_wake = false;
             transfers = (struct ui_perf_transfers){0};
-            if (*trace)
+            if (trace->trace)
             {
                 uint32_t submitted = USEC_TIMER;
                 ui_perf_note_rects(UI_PERF_CAPTION, 0, rows);
                 ui_perf_note_submit(submitted - submitting);
             }
-            flow_due = flow_moving ? ui_pace_next(&flow_pace, flow_start)
+            flow_due = flow_moving ? flow_pace_next(&flow_pace, flow_start)
                                    : ui_clock_start() + ui_frame_period();
             yield();
         }
-        else if (!dark && (art_owed || caption_owed) && frame_due(flow_due) &&
+        else if (!dark && (art_owed || caption_owed ||
+                           (stock_slide && (fade || bar_drop_owed(USEC_TIMER)))) &&
+                 frame_due(flow_due) &&
                  !dispatch_first)
         {
             show_carousel_entry();
-            if (fade)
+            if (fade && !stock_slide)
                 full_flush_owed = true;
             if (motion && !trace_attempted)
             {
                 transfers = (struct ui_perf_transfers){0};
                 deferred_rows = 0;
-                *trace = ui_perf_begin(model->motion_trace ?: "cover-flow");
+                const char *route = leaving ? "cover-flow-exit" :
+                                    model->motion_trace ?: "cover-flow";
+                *trace = ui_motion_begin(route);
                 trace_attempted = true;
             }
-            if (motion && !flow_moving)
+            bool motion_begins = motion && !flow_moving;
+            if (motion_begins)
             {
                 flow_start = ui_clock_start();
                 flow_moving = true;
@@ -7503,11 +9240,11 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
              * has changed since it was last flushed. */
             int art_y = 0, art_h = 0;
             bool joined;
-            uint32_t lock_start = *trace ? USEC_TIMER : 0;
+            uint32_t lock_start = trace->trace ? USEC_TIMER : 0;
             buf_ctx_lock();
-            uint32_t frame_start = *trace ? USEC_TIMER : 0;
+            uint32_t frame_start = trace->trace ? USEC_TIMER : 0;
             uint32_t stages[UI_COVER_STAGE_COUNT];
-            if (*trace)
+            if (trace->trace)
             {
                 memset(stages, 0, sizeof(stages));
                 if (!flat_view())
@@ -7540,10 +9277,12 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                 if (pf_state == pf_scrolling)
                 {
                     update_scroll_animation();
-                    /* Publish the complete framebuffer once on the final pose. */
                     if (pf_state == pf_idle && !leaving)
                     {
-                        full_flush_owed = true;
+                        /* The 3D renderer tracks changed rows, including at
+                         * rest. Only a flat view or fade needs the full flush. */
+                        if (flat_view() || fade)
+                            full_flush_owed = true;
                         drew_caption |= caption_owed || captioned_index != carousel_caption_index();
                         caption_owed = false;
                         captioned_index = carousel_caption_index();
@@ -7561,10 +9300,12 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
              * the covers, or above them -- but how far down a cover reaches is
              * a property of the album, so where they do meet the clear has to
              * take both at once, or the second would wipe the first. */
-            joined = full_repaint_owed
-                  || (drew_art && pf_text_h > 0
-                      && pf_text_y < art_y + art_h
-                      && pf_text_y + pf_text_h > art_y);
+            int caption_end = pf_text_y + pf_text_h;
+            bool caption_over_art = drew_caption && !flat_view() &&
+                pf_text_y < pf_slides_y1 && caption_end > pf_slides_y0;
+            joined = full_repaint_owed || caption_over_art
+                  || (drew_art && pf_text_h > 0 && pf_text_y < art_y + art_h &&
+                      caption_end > art_y);
 
             /* Joined only by an overlap, the clear repaints the same ground
              * outside the covers' rows and the caption's, so only those rows
@@ -7572,18 +9313,21 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             int paint_y = art_y, paint_h = art_h;
             if (joined)
             {
-                paint_y = 0;
-                paint_h = pf_height;
+                /* A caption-only change needs the original pixels under
+                 * its glyphs, but leaves the rest of the cover untouched. */
+                bool caption_only = !drew_art && !full_repaint_owed;
+                paint_y = caption_only ? pf_text_y : 0;
+                paint_h = caption_only ? pf_text_h : pf_height;
                 drew_art = true;
                 drew_caption = (pf_text_h > 0);
-                if (full_repaint_owed)
+                if (full_repaint_owed || caption_only)
                 {
                     art_y = paint_y;
                     art_h = paint_h;
                 }
             }
 
-            paint.tracing = *trace != 0;
+            paint.tracing = trace->trace != 0;
             paint.caption_us = 0;
             int ink_left = 0, ink_right = LCD_WIDTH;
             struct flow_damage damage = { LCD_HEIGHT, 0 };
@@ -7616,7 +9360,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                 previous_ink.left = 0;
                 previous_ink.right = LCD_WIDTH;
             }
-            uint32_t render = *trace ? (uint32_t)USEC_TIMER - frame_start : 0;
+            uint32_t render = trace->trace ? (uint32_t)USEC_TIMER - frame_start : 0;
 #if PF_SHOW_STATS
             pf_stats_draw();
             t_flush = USEC_TIMER;
@@ -7624,7 +9368,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
 
             flow_stages = NULL;
             buf_ctx_unlock();
-            if (*trace)
+            if (trace->trace)
             {
                 uint32_t measured = paint.caption_us;
                 for (unsigned i = 0; i < UI_COVER_OTHER; i++)
@@ -7659,10 +9403,23 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                 dirty_end = LCD_HEIGHT;
                 full_flush_owed = false;
             }
+            if (bar_drop_compose(USEC_TIMER))
+            {
+                dirty_top = 0;
+                dirty_end = MAX(dirty_end, pf_vp_y + pf_chrome_h);
+            }
             unsigned parts = UI_PERF_ART, caption_rows = 0;
             if (caption_flush_owed)
             {
                 int top = caption_flush_top, end = caption_flush_end;
+                /* Synchronous output pays another presentation for a second
+                 * rectangle. Keep art and caption in one transfer. */
+                if ((stock_look() || !split_caption_transfer()) &&
+                    dirty_end > dirty_top)
+                {
+                    dirty_top = MIN(dirty_top, top);
+                    dirty_end = MAX(dirty_end, end);
+                }
                 if (dirty_end <= top || dirty_top >= end)
                     ;
                 else if (dirty_top <= top && end <= dirty_end)
@@ -7685,16 +9442,32 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                 }
             }
             int rows = MAX(0, dirty_end - dirty_top);
-            if (rows)
+            if (rows || (stock_slide && fade))
             {
-                uint32_t start = *trace ? USEC_TIMER : 0;
-                if (fade)
+                uint32_t start = trace->trace ? USEC_TIMER : 0;
+                if (stock_slide && fade)
+                {
+                    uint32_t age = (uint32_t)USEC_TIMER - fade_start;
+                    int away = flow_stock_offset(age + (leaving ? leave_skip : 0),
+                                                 leaving);
+                    bool clear = false;
+                    if (ui_scene_present_cover_split(fade, away, rows > 0, &clear)
+                        && clear && !leaving)
+                    {
+                        fade = NULL;
+                        opacity = 256;
+                    }
+                }
+                else if (fade)
                 {
                     uint32_t age = (uint32_t)USEC_TIMER - fade_start;
                     unsigned duration = leaving ? FLOW_LEAVE_FADE_US : FLOW_MENU_FADE_US;
                     unsigned phase = MIN(age, duration) * 256 / duration;
                     unsigned alpha = leaving ? leave_from * (256 - phase) / 256 : phase;
-                    if (flow_present_fade(fade, alpha))
+                    bool shown = stock_look() && pf_scene_split
+                        ? flow_present_split(fade, age, leaving, leave_rows)
+                        : flow_present_fade(fade, alpha);
+                    if (shown)
                         opacity = alpha;
                     if (phase == 256 && !leaving)
                     {
@@ -7705,21 +9478,35 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                     }
                 }
                 else
-                    lcd_update_rect(0, dirty_top, LCD_WIDTH, rows);
-                if (*trace)
+                    carousel_submit((struct ui_dirty_rect){0, dirty_top, LCD_WIDTH, rows},
+                                    pf_state == pf_idle && !motion);
+                if (trace->trace)
                     ui_perf_add_transfer(&transfers, start, parts & UI_PERF_ART ?
                                          UI_PERF_ART : UI_PERF_CAPTION);
             }
             else
                 parts = 0;
 
+            /* The stock look's motion starts from the refresh its first frame
+             * finished in, however long that frame took to draw, so the
+             * second frame follows it by two refreshes and moves two
+             * refreshes' worth. */
+            if (motion_begins && stock_look())
+            {
+                uint32_t late = stock_rebase(&flow_start);
+                flow_row.start_us += late;
+                fade_start += late;
+                bar_drop.start += late;
+                caption_reveal += late;
+            }
             /* Set the art deadline from the art DMA. A second, narrow DMA can
              * use the remaining bandwidth without reserving another art TE. */
-            flow_due = motion ? ui_pace_next(&flow_pace, flow_start)
+            flow_due = motion ? flow_pace_next(&flow_pace, flow_start)
                               : ui_clock_start() + ui_frame_period();
             caption_pixels = 0;
             caption_wake = false;
-            if (motion && !flat_view() && caption_flush_owed && rows < 150)
+            if (motion && !flat_view() && !stock_look() && caption_flush_owed &&
+                rows < 150)
             {
                 caption_pixels = (150 - rows) * LCD_WIDTH;
                 uint32_t slot;
@@ -7736,7 +9523,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                 {
                     deferred_rows += stage_caption(caption_left, caption_right,
                                                    &caption_flush_top, caption_flush_end,
-                                                   caption_pixels, *trace ? &transfers : NULL);
+                                                   caption_pixels, trace->trace ? &transfers : NULL);
                     caption_flush_owed = caption_flush_top < caption_flush_end;
                     caption_pixels = 0;
                     deferred_frames = 0;
@@ -7750,7 +9537,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                 parts |= UI_PERF_CAPTION;
                 deferred_rows = 0;
             }
-            if (*trace && transfers.sampled)
+            if (trace->trace && transfers.sampled)
             {
                 ui_perf_note_rects(parts, parts & UI_PERF_ART ? rows : 0, caption_rows);
                 ui_perf_note_render(render);
@@ -7759,6 +9546,21 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             }
             if (pf_scene.capturing)
                 ui_scene_start(&pf_scene);
+            if (pf_hold_reflections)
+            {
+                buf_ctx_lock();
+                pf_hold_reflections = false;
+                buf_ctx_unlock();
+                wake_pf_thread();
+            }
+            /* Land the scroll on its last submitted frame. The next input
+             * can be a new scroll or a page exit after an idle wait. */
+            if (trace_attempted && pf_state == pf_idle && !fade)
+            {
+                ui_motion_end(trace);
+                trace_attempted = false;
+                flow_moving = false;
+            }
             first_frame = false;
             dirty_top = LCD_HEIGHT;
             dirty_end = 0;
@@ -7773,9 +9575,11 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
 
         else if (!art_owed && !caption_owed)
         {
-            if (!dark && dirty_end > dirty_top && !dispatch_first)
+            if (!dark && !dispatch_first)
             {
-                lcd_update_rect(dirty_left, dirty_top, dirty_right - dirty_left, dirty_end - dirty_top);
+                carousel_submit((struct ui_dirty_rect) {dirty_left, dirty_top,
+                                dirty_right - dirty_left, dirty_end - dirty_top},
+                                pf_state == pf_idle && !fade);
                 dirty_left = LCD_WIDTH;
                 dirty_right = 0;
                 dirty_top = LCD_HEIGHT;
@@ -7783,9 +9587,10 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             }
         }
 
-        /* Whatever the button below is about to change, the frame showing it
-         * has not been drawn yet -- this one went out before the switch. */
-        if (button != ACTION_NONE)
+        /* A quick screen can restore the exact frame it covered. Its
+         * handler requests a repaint if the caller's pixels are stale. */
+        if (button != ACTION_NONE && button != ACTION_STD_QUICKSCREEN &&
+            button != ACTION_WPS_QUICKSCREEN)
         {
             art_owed = true;
             /* Only the wheel is on the hot path. Everything else can put
@@ -7797,7 +9602,13 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                 full_repaint_owed = true;
         }
 
-        if (leaving && (pf_state == pf_idle || dark))
+        /* Still covers have no motion of their own to wait for, so the
+         * leave lasts as long as the menu's return. */
+        if (leaving && (pf_state == pf_idle || dark) &&
+            !(still_covers && fade && !dark &&
+              (uint32_t)USEC_TIMER - fade_start <
+              (stock_slide ? FLOW_STOCK_SLIDE_US - leave_skip
+                           : FLOW_LEAVE_FADE_US)))
             return leave_result;
 
         enum agents_nav_screen nav = agents_nav_pending();
@@ -7809,13 +9620,20 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             button = PF_BACK;
         }
         else if (nav == AGENTS_NAV_AGENTS) return GO_TO_AGENTS;
-        else if (nav == AGENTS_NAV_WPS) return GO_TO_WPS;
+        else if (nav == AGENTS_NAV_WPS)
+        {
+            if (!flat_view() && !panel.live)
+                request_wps_rise("agents-wps", false, action_us);
+            return GO_TO_WPS;
+        }
         switch (button) {
 #ifdef HAVE_USB_PODLINK
         case ACTION_AGENTS_REMOTE_SWITCH:
         case ACTION_AGENTS_SWITCH:
             return GO_TO_AGENTS;
         case ACTION_REMOTE_WPS:
+            if (!flat_view() && !panel.live)
+                request_wps_rise("remote-wps", false, action_us);
             return GO_TO_WPS;
         case ACTION_AGENTS_REMOTE_COVERS:
         case ACTION_AGENTS_COVERS:
@@ -7823,16 +9641,45 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             goto leave_covers;
 #endif
         case PF_WPS:
-            if (!flat_view() && !panel.live && model->play_album &&
-                !(audio_status() & AUDIO_STATUS_PLAY) && !cider_active())
+        {
+            if (model->panel_request)
+                request_wps_rise(panel.live ? "panel-open-wps" : "flat-open-wps",
+                                 true, action_us);
+            if (flat_view() || panel.live || !model->play_album)
+                return GO_TO_WPS;
+            /* While playing, match stock's pause. A stopped or paused
+             * player starts the album under the centre cover. */
+            int status = audio_status();
+            bool playing = (status & (AUDIO_STATUS_PLAY | AUDIO_STATUS_PAUSE))
+                           == AUDIO_STATUS_PLAY;
+            if (cider_active())
             {
-                int result = stock_to_wps(target, false, model->play_album(target), action_us);
-                if (result != CAROUSEL_MENU_STAY)
-                    return result;
-                art_owed = caption_owed = full_repaint_owed = true;
-                break;
+                struct cider_status source;
+                cider_status(&source);
+                playing = source.available && source.rate;
+                playback_scene.rise_path = playing ? "cider-playing" :
+                    source.available ? "cider-paused" : "cider-stopped";
+                if (playing)
+                    cider_control("toggle", 0);
             }
-            return GO_TO_WPS;
+            else
+            {
+                playback_scene.rise_path = playing ? "local-playing" :
+                    model->external ? "cider-stopped" :
+                    (status & AUDIO_STATUS_PAUSE) ? "local-paused" : "local-stopped";
+                if (playing)
+                    pause_action(false);
+            }
+            if (playing)
+                return GO_TO_WPS;
+            int result = album_to_wps(center_index, false,
+                                      model->play_album(center_index), action_us);
+            if (result != CAROUSEL_MENU_STAY)
+                return result;
+            finish_wps_rise("skipped", "album-unavailable", USEC_TIMER, 0);
+            art_owed = caption_owed = full_repaint_owed = true;
+            break;
+        }
         case PF_QUIT:
         case PF_BACK:
 #ifdef HAVE_USB_PODLINK
@@ -7840,6 +9687,10 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
 #endif
             if (flat_view() || !pf_motion_scale || dark || leaving)
                 return leave_result;
+            ui_motion_end(trace);
+            trace_attempted = false;
+            flow_moving = false;
+            flow_due = USEC_TIMER;
             if (pf_scene.backdrop_handle > 0 && pf_scene_stale())
             {
                 /* Join before the theme changes, as for the modal screens. */
@@ -7851,10 +9702,30 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                 lcd_set_foreground(pf_fg_color);
                 lcd_set_drawmode(DRMODE_FG);
             }
+            leave_rows = fade && !leaving
+                ? flow_split_entered((uint32_t)USEC_TIMER - fade_start)
+                : MENU_PANE_X;
+            leave_skip = fade && !leaving
+                ? FLOW_STOCK_SLIDE_US -
+                  MIN((uint32_t)USEC_TIMER - fade_start, FLOW_STOCK_SLIDE_US)
+                : 0;
             fade_start = USEC_TIMER;
             leave_from = opacity;
             fade = pf_scene.backdrop_handle > 0 ? &pf_scene : NULL;
-            stock_leave(&flow_row, fade_start);
+            stock_slide = still_covers && fade && pf_scene_split;
+            flow_path_note(true, fade, still_covers);
+            bar_drop.frozen = true;
+            if (stock_slide)
+            {
+                bar_drop_hide();
+                pf_caption_hidden = true;
+                caption_waits = false;
+                caption_owed = true;
+            }
+            if (!still_covers)
+                stock_leave(&flow_row, fade_start);
+            else if (ultra_flow_on)
+                stock_ultra_leave(&flow_row, fade_start);
             step = 1;
             pf_state = pf_scrolling;
             leaving = true;
@@ -7863,12 +9734,13 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
         case ACTION_WPS_QUICKSCREEN:
             /* Leave the model, position and surfaces alive under the overlay.
              * Join before the theme changes, as for the other modal screens. */
-            ui_perf_end(*trace);
-            *trace = 0;
+            ui_motion_end(trace);
             trace_attempted = false;
             end_pf_thread();
             ret = quick_screen_current(button, NULL);
             if (ret == QUICKSCREEN_IN_USB) return GO_TO_ROOT;
+            if (ret != QUICKSCREEN_RESTORED)
+                art_owed = full_repaint_owed = true;
             create_pf_thread();
             if (pf_show_statusbar)
                 sb_set_persistent_title(model_title(), Icon_NOICON, SCREEN_MAIN);
@@ -7884,8 +9756,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
              * a CAROUSEL_MENU_* sentinel to stay. */
             if (!model->on_menu)
                 break;
-            ui_perf_end(*trace);
-            *trace = 0;
+            ui_motion_end(trace);
             trace_attempted = false;
             end_pf_thread();
             ret = model->on_menu();
@@ -7954,6 +9825,13 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
         {
             if (model->panel_request)
             {
+                uint32_t now = USEC_TIMER;
+                bool scene = fade || pf_scene.capturing ||
+                             (!flat_view() && stock_entering(&flow_row));
+                bool settling = !flat_view() && stock_animating(&flow_row, now);
+                const char *path = after_wps ? "after-wps" : scene ? "entry" :
+                    pf_state == pf_scrolling ? "scroll" :
+                    settling ? "settling" : reopening ? "reopen" : "rest";
                 /* The album the caption names: the scroll's target. */
                 if (pf_state == pf_scrolling)
                 {
@@ -7966,11 +9844,10 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
                     }
                     pf_state = pf_idle;
                 }
-                ui_perf_end(*trace);
-                *trace = 0;
+                ui_motion_end(trace);
                 trace_attempted = false;
-                if (open_album_panel(0, 0))
-                    flip_to(true);
+                open_album_panel(0, 0, path, scene);
+                after_wps = reopening = false;
                 break;
             }
             /* Settle the animation onto the slide the user is looking at, so
@@ -7980,7 +9857,7 @@ static int album_covers_loop(unsigned *trace, bool restored_pixels)
             end_pf_thread();
             if (!carousel_save_resume())
             {
-                splash(HZ, "Not enough memory to keep covers");
+                splash(HZ, str(LANG_CAROUSEL_KEEP_COVERS_NO_MEMORY));
                 create_pf_thread();
                 break;
             }
@@ -8041,7 +9918,12 @@ int carousel_run(const struct carousel_model *m, const char *selected_file)
         result = CAROUSEL_REMOTE_RETURN;
     }
     else if (nav == AGENTS_NAV_AGENTS) result = GO_TO_AGENTS;
-    else if (nav == AGENTS_NAV_WPS) result = GO_TO_WPS;
+    else if (nav == AGENTS_NAV_WPS)
+    {
+        if (!playback_scene.rise_path && !flat_view() && !panel.live)
+            request_wps_rise("agents-wps", false, USEC_TIMER);
+        result = GO_TO_WPS;
+    }
     else if (nav == AGENTS_NAV_COVERS) agents_nav_take(nav);
     if (m->panel_request && (result == GO_TO_WPS || result == CAROUSEL_PLAY_ALBUM))
     {
@@ -8052,8 +9934,8 @@ int carousel_run(const struct carousel_model *m, const char *selected_file)
         wps_handover.panel_open = panel.live && panel.to != 0;
         if (wps_handover.panel_open)
         {
-            ui_perf_end(panel.trace);
-            panel.trace = 0;
+            ui_motion_end(&panel.trace);
+            note_album_open(false, "playback");
             panel.moving = panel.play_pending = panel.play_failed = false;
             panel.scroll_frames = 0;
         }
@@ -8061,6 +9943,32 @@ int carousel_run(const struct carousel_model *m, const char *selected_file)
             close_album_panel();
         if (flat_view())
             ui_scene_capture_modal(&wps_handover.sheet);
+        if (playback_scene.rise_path)
+        {
+            /* Play owns its sheet even when navigation motion is off. */
+            const char *skip = !lcd_active() ? "lcd-off" :
+                (!playback_scene.rise_from_play && !pf_motion_scale)
+                ? "motion-off" : NULL;
+            if (!skip)
+            {
+                ui_scene_interrupt();
+                /* Reserve the front before the new playlist takes its audio
+                 * buffer. The back remains the last Cover Flow frame. */
+                playback_scene.sheet = capture_page();
+                if (playback_scene.sheet > 0)
+                    playback_scene.sheet_front =
+                        core_alloc_free_space(CHROME_FRAME * sizeof(pix_t));
+                if (playback_scene.sheet_front > 0)
+                    playback_scene.pending = true;
+                else
+                {
+                    drop_playback_bitmap(&playback_scene.sheet);
+                    skip = "no-memory";
+                }
+            }
+            if (skip)
+                finish_wps_rise("skipped", skip, USEC_TIMER, 0);
+        }
         /* The Cover Flow pixels are fullscreen. Its viewport stack has
          * already unwound to Home so that playback can take over. */
         wps_handover.sheet.status_height = 0;
@@ -8069,14 +9977,14 @@ int carousel_run(const struct carousel_model *m, const char *selected_file)
     {
         close_album_panel();
         if (!pf_scene_refresh())
-            ui_scene_discard(&pf_scene);
+            discard_menu_scene();
         if (pf_scene.backdrop_handle > 0 && flat_view())
             ui_scene_close_modal(&pf_scene, pf_shown, "covers-down");
         else if (pf_scene.backdrop_handle > 0 && pf_shown &&
                  (result == GO_TO_PREVIOUS || result == CAROUSEL_REMOTE_RETURN))
-            ui_scene_restore_modal(&pf_scene);
+            menu_pane_resume_cover(ui_scene_restore_modal(&pf_scene));
         else
-            ui_scene_discard(&pf_scene);
+            discard_menu_scene();
         carousel_wps_end(false);
     }
     agents_nav_leave(AGENTS_NAV_COVERS);
@@ -8098,6 +10006,7 @@ static int carousel_body(const struct carousel_model *m, const char *selected_fi
      * directly from apps/gui/wps.c (the "coverflow" WPS select-action and
      * the custom STOP-opens-coverflow behavior), bypassing that dispatcher
      * entirely. Activity tracking covers both entry paths. */
+    bool after_wps = wps_handover.returning || playback_scene.returning;
     bool restored_pixels = wps_handover.returning && wps_handover.restored_pixels;
     push_activity_without_refresh(ACTIVITY_ALBUMCOVERS);
     carousel_prepare_transition();
@@ -8139,7 +10048,8 @@ static int carousel_body(const struct carousel_model *m, const char *selected_fi
     model->set_initial(selected_file);
     if (wps_handover.returning)
     {
-        set_current_slide(MIN(wps_handover.index, number_of_slides - 1));
+        if (!m->external)
+            set_current_slide(MIN(wps_handover.index, number_of_slides - 1));
         if (wps_handover.panel_open)
         {
             static struct panel_request current;
@@ -8158,7 +10068,20 @@ static int carousel_body(const struct carousel_model *m, const char *selected_fi
         wps_handover.model = NULL;
         wps_handover.returning = false;
     }
-    create_pf_thread();
+    bool loader = create_pf_thread();
+    if (loader && pf_entry_prepared && !model->external && !panel.live &&
+        pf_motion_scale && lcd_active())
+    {
+        /* Keep the source page on the panel while the decoder fills the
+         * visible window. Missing art resolves to the normal placeholder. */
+        font_prefetch_begin();
+        prefetch_caption(center_index);
+        font_prefetch_end();
+        long until = current_tick + 2 * HZ;
+        while (lcd_active() && TIME_BEFORE(current_tick, until) &&
+               (!restored_covers_ready() || font_prefetch_busy()))
+            sleep(1);
+    }
     if (playback_scene.returning)
     {
         pf_wps_entry = true;
@@ -8170,17 +10093,23 @@ static int carousel_body(const struct carousel_model *m, const char *selected_fi
     /* Play held is the random spin here, and held long enough it would power
      * off. Held Play on the playing screen opens this, and that hold still
      * powers off, until Play is let go: see album_covers_loop(). */
-    button_set_sw_poweroff_state(button_status() & BUTTON_PLAY);
-    unsigned trace = 0;
+    if (!ui_wheel_navigation())
+        button_set_sw_poweroff_state(button_status() & BUTTON_PLAY);
+    struct ui_motion trace = {0};
     cover_resume_dirty = false;
-    ret = album_covers_loop(&trace, restored_pixels || pf_entry_prepared);
+    ret = album_covers_loop(&trace, restored_pixels || pf_entry_prepared,
+                            after_wps);
+    wheel_set_detent_mode(false);
     button_set_sw_poweroff_state(true);
 
     remember_current_cover();
+    pf_left_key_valid = model->album_key && model->album_key(center_index, &pf_left_key);
     if (cover_resume_dirty)
         status_save(true);
     cleanup();
-    ui_perf_end(trace);
+    ui_motion_end(&trace);
+    ui_perf_flow_path(flow_path.enter, flow_path.enter_why,
+                      flow_path.leave, flow_path.leave_why);
 
     /* CAROUSEL_PLAY_ALBUM belongs with these: album_covers() turns it into
      * GO_TO_WPS, so the screen underneath is about to be replaced either way

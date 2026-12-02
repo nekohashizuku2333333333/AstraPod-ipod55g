@@ -58,6 +58,9 @@
 #include "audio/sound_feedback.h"
 #include "system/shutdown.h"
 #include "system/volume.h"
+#if defined(IPOD_6G) && defined(ASTRAPOD_ROCK_COMPAT) && !defined(SIMULATOR)
+#include "ghost-volume-trace.h"
+#endif
 #include "sound.h"
 #include "screens/context_menu.h"
 #include "audio/ab_repeat.h"
@@ -78,6 +81,8 @@
 #include "playlist/viewer.h"
 #include "wps.h"
 #include "ui/native_wps.h"
+#include "ui/native_theme_runtime.h"
+#include "stock_wps.h"
 #include "ui/scene.h"
 #include "viewers/lyric_viewer/lyric_viewer.h"
 #include "cider.h"
@@ -101,6 +106,7 @@
 
 static struct wps_state wps_state;
 static bool wps_fullscreen;
+static unsigned wps_track_serial;
 
 /* initial setup of wps_data  */
 static void wps_state_init(void);
@@ -551,10 +557,13 @@ static void wps_lcd_activation_hook(unsigned short id, void *param)
     button_queue_post(BUTTON_NONE, 0);
 }
 
-static void leave_playback(void)
+static void suspend_playback(bool keep_page)
 {
     cider_spectrum_wps(false);
-    native_wps_close();
+    if (keep_page)
+        native_wps_suspend(true);
+    else
+        native_wps_close();
     if (wps_fullscreen)
     {
         viewportmanager_theme_undo(SCREEN_MAIN, false);
@@ -563,13 +572,25 @@ static void leave_playback(void)
     remove_event(LCD_EVENT_ACTIVATION, wps_lcd_activation_hook);
 }
 
-static void enter_playback(const struct wps_state *state)
+static void leave_playback(void)
+{
+    suspend_playback(false);
+}
+
+static void resume_playback(void)
 {
     if (!wps_fullscreen)
     {
         viewportmanager_theme_enable(SCREEN_MAIN, false, NULL);
         wps_fullscreen = true;
     }
+    native_wps_suspend(false);
+    add_event(LCD_EVENT_ACTIVATION, wps_lcd_activation_hook);
+}
+
+static void enter_playback(const struct wps_state *state)
+{
+    resume_playback();
     if (!native_wps_active())
         native_wps_open(state);
     native_wps_invalidate();
@@ -620,6 +641,118 @@ static long do_party_mode(long action)
         }
     }
     return action;
+}
+
+/* A wheel seek accumulates while the key repeats. Only release commits it,
+ * so the current page keeps polling input and system events during the hold. */
+void wps_wheel_transport(int action)
+{
+    static struct cider_state source;
+    static char seek_id[sizeof(source.id)];
+    static uint32_t seek_generation;
+    static char seek_path[MAX_PATH];
+    static int seek_index;
+    static bool seek_remote;
+    static int seek_direction;
+    static long seek_position, seek_step;
+    bool remote = cider_active();
+    if (audio_status() & AUDIO_STATUS_RECORD)
+    {
+        seek_direction = 0;
+        return;
+    }
+
+    if (action == ACTION_WPS_PLAY || action == ACTION_WPS_SKIPPREV ||
+        action == ACTION_WPS_SKIPNEXT)
+    {
+        seek_direction = 0;
+        if (remote)
+        {
+            cider_wps_action(action);
+            return;
+        }
+        if (do_party_mode(action) == ACTION_NONE)
+            return;
+        const struct mp3entry *track = audio_current_track();
+        if (action == ACTION_WPS_PLAY)
+        {
+            int status = audio_status();
+            if (status & AUDIO_STATUS_PLAY)
+                wps_do_action(status & AUDIO_STATUS_PAUSE ?
+                              WPS_PLAY : WPS_PAUSE, true);
+            else if (playlist_amount() > 0)
+                playlist_resume_track(MAX(0, global_status.resume_index),
+                                      global_status.resume_crc32,
+                                      global_status.resume_elapsed,
+                                      global_status.resume_offset);
+        }
+        else if (track && action == ACTION_WPS_SKIPNEXT)
+            next_track(track);
+        else if (track)
+            prev_track(track, DEFAULT_SKIP_THRESH);
+        return;
+    }
+
+    const struct mp3entry *track = remote ? NULL : audio_current_track();
+    if (remote)
+        cider_snapshot(&source);
+    int index = remote ? 0 : playlist_get_display_index();
+    bool same = remote == seek_remote &&
+        (remote ? source.generation == seek_generation &&
+                  !strcmp(source.id, seek_id) :
+                  track && index == seek_index && !strcmp(track->path, seek_path));
+    if ((!remote && global_settings.party_mode) ||
+        (remote && (!source.available || !source.have)) || (!remote && !track))
+    {
+        seek_direction = 0;
+        return;
+    }
+
+    if (action == ACTION_WPS_STOPSEEK)
+    {
+        if (seek_direction && same)
+        {
+            if (remote)
+                cider_control("seek", seek_position);
+            else
+            {
+                audio_pre_ff_rewind();
+                audio_ff_rewind(seek_position);
+            }
+        }
+        seek_direction = 0;
+        return;
+    }
+
+    long length = remote ? source.duration : track->length;
+    if (length <= 0)
+        return;
+    int direction = action == ACTION_WPS_SEEKFWD ? 1 : -1;
+    if (!same || direction != seek_direction)
+    {
+        seek_remote = remote;
+        if (remote)
+        {
+            strlcpy(seek_id, source.id, sizeof(seek_id));
+            seek_generation = source.generation;
+        }
+        else
+        {
+            seek_index = index;
+            strlcpy(seek_path, track->path, sizeof(seek_path));
+        }
+        seek_position = remote ? cider_position(&source, current_tick, HZ) :
+                                 track->elapsed;
+        seek_step = 1000L * global_settings.ff_rewind_min_step;
+        seek_direction = direction;
+    }
+    else
+        seek_step += seek_step >> (global_settings.ff_rewind_accel + 3);
+
+    long remaining = direction > 0 ? length - seek_position : seek_position;
+    seek_step = MIN(seek_step, MAX(remaining * FF_REWIND_MAX_PERCENT / 100,
+                                  MIN_FF_REWIND_STEP));
+    seek_position = MAX(0L, MIN(length, seek_position + direction * seek_step));
 }
 
 /* Album covers takes ownership of the display. True when the WPS
@@ -708,32 +841,6 @@ static bool context_go_to(int retval, long *go_to)
     return true;
 }
 
-static inline int action_wpsab_single(long button)
-{
-/* The iPods/X5/M5 use a single button for the A-B mode markers,
-   defined as ACTION_WPSAB_SINGLE in their config files. */
-#ifdef ACTION_WPSAB_SINGLE
-        static int wps_ab_state = 0;
-        if (button == ACTION_WPS_HOTKEY && ab_repeat_mode_enabled())
-        {
-            switch (wps_ab_state)
-            {
-                case 0: /* set the A spot */
-                    button = ACTION_WPS_ABSETA_PREVDIR;
-                    break;
-                case 1: /* set the B spot */
-                    button = ACTION_WPS_ABSETB_NEXTDIR;
-                    break;
-                case 2:
-                    button = ACTION_WPS_ABRESET;
-                    break;
-            }
-            wps_ab_state = (wps_ab_state+1) % 3;
-        }
-#endif /* def ACTION_WPSAB_SINGLE */
-    return button;
-}
-
 /* The WPS can be left in two ways:
  *      a)  call a function, which draws over the wps. In this case, the wps
  *          will be still active (i.e. the below function didn't return)
@@ -763,8 +870,13 @@ static long wps_run(bool return_agents, struct ui_scene *lyrics_scene)
     long button = 0;
     bool restore = true;
     bool exit = false;
+    bool lyrics_requested = false;
     long last_left = 0, last_right = 0;
     struct wps_state *state = get_wps_state();
+
+    struct stock_wps stock = {0};
+    bool fruit = ui_theme_style(UI_STYLE_MENU_TREE) == UI_MENU_TREE_STOCK &&
+                 ui_theme_style(UI_STYLE_WPS_LAYOUT) == UI_WPS_LAYOUT_CLASSIC;
 
     ab_reset_markers();
 
@@ -819,11 +931,16 @@ static long wps_run(bool return_agents, struct ui_scene *lyrics_scene)
         if (restore)
         {
             restore = false;
-            add_event(LCD_EVENT_ACTIVATION, wps_lcd_activation_hook);
+            stock = (struct stock_wps){0};
             enter_playback(state);
         }
         else
             gwps_caption_backlight(state);
+        if (fruit)
+        {
+            stock_wps_update(&stock, state, wps_track_serial);
+            native_wps_stock_controls(&stock.controls);
+        }
         if (carousel_wps_present_pending())
             carousel_wps_present(state);
         else
@@ -843,9 +960,9 @@ static long wps_run(bool return_agents, struct ui_scene *lyrics_scene)
         if (button && !IS_SYSEVENT(button) )
             storage_spin();
 
-        /* Poll PCM while the display is visible. Each retained node damages
-         * only the region it actually changed. */
-        button = get_action(CONTEXT_WPS|ALLOW_SOFTLOCK, lcd_active() ? 1 : HZ/5);
+        button = lyrics_requested ? ACTION_WPS_LYRICS :
+                 get_action(CONTEXT_WPS | ALLOW_SOFTLOCK, native_wps_timeout());
+        lyrics_requested = false;
         uint32_t action_us = USEC_TIMER;
 
 #ifdef HAVE_USB_PODLINK
@@ -857,18 +974,32 @@ static long wps_run(bool return_agents, struct ui_scene *lyrics_scene)
            playlist or if using the sleep timer. */
         if (!cider_active() && !(audio_status() & AUDIO_STATUS_PLAY))
             exit = true;
-        /* SELECT owns the one lyrics page on both playback sources. Keep
-         * the WPS pixels until that page captures its animated underlay. */
-        if (button == ACTION_WPS_BROWSE || button == ACTION_WPS_LYRICS)
+        if (fruit && !exit)
+        {
+            int raw;
+            get_action_statuscode(&raw);
+            if (button == ACTION_WPS_CONTEXT && (raw & BUTTON_PLAY))
+                continue;
+            stock_wps_update(&stock, state, wps_track_serial);
+            if (stock_wps_action(&stock, state, button))
+                continue;
+        }
+        /* Keep the WPS pixels until Lyrics captures its animated underlay. */
+        if ((!fruit && button == ACTION_WPS_BROWSE) ||
+            button == ACTION_WPS_LYRICS)
         {
             /* A pending volume or seek value belongs to the playback page.
              * Close its trace and view before handing over the same pixels. */
             ui_scene_interrupt();
-            ui_scene_open_modal(lyrics_scene, "lyrics-up");
+            bool transform = native_wps_art_turned() && lyrics_classic_layout();
+            if (!transform)
+                ui_scene_open_modal(lyrics_scene, "lyrics-up");
             native_wps_close();
             cider_spectrum_wps(false);
-            int lyrics_ret = lyric_viewer();
-            ui_scene_close_modal(lyrics_scene, true, "lyrics-down");
+            int lyrics_ret = transform ? lyric_viewer_from_wps(lyrics_scene)
+                                       : lyric_viewer();
+            if (!transform)
+                ui_scene_close_modal(lyrics_scene, true, "lyrics-down");
             if (lyrics_ret == GO_TO_ROOT)
             {
                 leave_playback();
@@ -887,8 +1018,6 @@ static long wps_run(bool return_agents, struct ui_scene *lyrics_scene)
         }
         button = do_party_mode(button); /* block select actions in party mode */
 
-        button = action_wpsab_single(button); /* iPods/X5/M5 */
-
         struct mp3entry *track = state->id3;
         switch(button)
         {
@@ -898,28 +1027,6 @@ static long wps_run(bool return_agents, struct ui_scene *lyrics_scene)
                 leave_playback();
                 return GO_TO_AGENTS;
 #endif
-            case ACTION_WPS_HOTKEY:
-            {
-                /* The previous SELECT action is now SELECT+PLAY. */
-                int act = HK_CTX_GET(0, global_settings.wps_select_action);
-                long go_to;
-
-                if (act == HOTKEY_OFF)
-                    break;
-                if (act == HOTKEY_ALBUM_COVERS)
-                {
-                    if (show_album_covers(&go_to, return_agents, action_us)) return go_to;
-                    restore = true;
-                    break;
-                }
-                if (!track) break;
-                leave_playback();
-                if (context_go_to(context_menu_wps_hotkey(track->path, act), &go_to))
-                    return go_to;
-                restore = true;
-            }
-            break;
-
             case ACTION_WPS_CONTEXT:
             {
                 long go_to;
@@ -935,10 +1042,12 @@ static long wps_run(bool return_agents, struct ui_scene *lyrics_scene)
                 }
                 if (!track) break;
                 leave_playback();
-                if (context_go_to(context_menu_show(track->path,
-                                      FILE_ATTR_AUDIO, CONTEXT_WPS, false,
-                                      ONPLAY_NO_CUSTOMACTION), &go_to))
+                int result = context_menu_show(track->path, FILE_ATTR_AUDIO,
+                                               CONTEXT_WPS, false,
+                                               ONPLAY_NO_CUSTOMACTION);
+                if (context_go_to(result, &go_to))
                     return go_to;
+                lyrics_requested = result == ONPLAY_LYRICS;
                 restore = true;
             }
             break;
@@ -953,6 +1062,14 @@ static long wps_run(bool return_agents, struct ui_scene *lyrics_scene)
 
             case ACTION_WPS_VOLUP: /* fall through */
             case ACTION_WPS_VOLDOWN:
+#if defined(IPOD_6G) && defined(ASTRAPOD_ROCK_COMPAT) && !defined(SIMULATOR)
+            {
+                int key;
+                get_action_statuscode(&key);
+                ghost_volume_trace(GHOST_VOLUME_EVENT, key, button,
+                                   global_status.volume);
+            }
+#endif
                 if (button == ACTION_WPS_VOLUP)
                     adjust_volume(1);
                 else
@@ -1111,29 +1228,30 @@ static long wps_run(bool return_agents, struct ui_scene *lyrics_scene)
 
             case ACTION_WPS_QUICKSCREEN:
             {
-                if (cider_active())
-                {
-                    if (!cider_available()) break;
-                    leave_playback();
-                    if (quick_screen_cider(button) == QUICKSCREEN_IN_USB)
-                        return GO_TO_ROOT;
-                    restore = true;
+                bool cider = cider_active();
+                if (cider && !cider_available())
                     break;
-                }
-                leave_playback();
-                bool enter_shortcuts_menu = global_settings.shortcuts_replaces_qs;
+
+                bool enter_shortcuts_menu = !cider && global_settings.shortcuts_replaces_qs;
+                /* Keep the retained page while the HUD owns the LCD. Its
+                 * restored pixels are still the page's last frame. */
+                suspend_playback(!enter_shortcuts_menu && quick_screen_uses_hud());
                 if (!enter_shortcuts_menu)
                 {
-                    int ret = quick_screen_quick(button);
+                    int ret = cider ? quick_screen_cider(button) : quick_screen_quick(button);
+                    if (ret & QUICKSCREEN_RESTORED)
+                    {
+                        resume_playback();
+                        break;
+                    }
+                    native_wps_close();
                     if (ret == QUICKSCREEN_IN_USB)
                         return GO_TO_ROOT;
-                    else if (ret == QUICKSCREEN_GOTO_SHORTCUTS_MENU)
-                        enter_shortcuts_menu = true;
-                    else
-                        restore = true;
+                    enter_shortcuts_menu = ret == QUICKSCREEN_GOTO_SHORTCUTS_MENU;
+                    restore = !enter_shortcuts_menu;
                 }
 
-                if (enter_shortcuts_menu) /* enter_shortcuts_menu */
+                if (enter_shortcuts_menu)
                 {
                     global_status.last_screen = GO_TO_SHORTCUTMENU;
                     int ret = do_shortcut_menu(NULL);
@@ -1254,6 +1372,8 @@ static void track_info_callback(unsigned short id, void *param)
     if (cider_active()) return;
     struct wps_state *state = &wps_state;
 
+    if (id == PLAYBACK_EVENT_TRACK_CHANGE)
+        ++wps_track_serial;
     if (id == PLAYBACK_EVENT_TRACK_CHANGE || id == PLAYBACK_EVENT_CUR_TRACK_READY)
     {
         state->id3 = ((struct track_event *)param)->id3;

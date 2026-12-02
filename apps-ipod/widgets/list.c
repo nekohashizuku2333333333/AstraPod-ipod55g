@@ -31,6 +31,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include "config.h"
+#include "ui/idle.h"
 #include "lcd.h"
 #include "font.h"
 #include "button.h"
@@ -55,6 +56,7 @@
 #include "draw/viewport.h"
 #include "system/appevents.h"
 #include "ui/frame.h"
+#include "ui/native_theme_runtime.h"
 #include "ui/statusbar.h"
 #include "metadata/album_palette.h"
 #include "database/tagcache.h"
@@ -139,7 +141,9 @@ static void gui_synclist_init_display_settings(struct gui_synclist * list)
     list->scroll_paginated = gs->scroll_paginated;
     list->keyclick = gs->keyclick;
     list->talk_menu = gs->talk_menu;
-    list->wraparound = gs->list_wraparound;
+    /* Fruit Company's stock rows snap and stop at both ends. */
+    list->wraparound = gs->list_wraparound &&
+                       strcmp(ui_theme_active_name(), "fruit-company") != 0;
     list->cursor_style = gs->cursor_style;
 }
 
@@ -186,6 +190,7 @@ void gui_synclist_init(struct gui_synclist * gui_list,
         list_init_item_height(gui_list, i);
     gui_list->data = data;
     gui_list->scroll_all = scroll_all;
+    gui_list->require_row_glyphs = false;
     gui_list->selected_size = selected_size;
     gui_list->title = NULL;
     gui_list->title_icon = Icon_NOICON;
@@ -197,15 +202,23 @@ void gui_synclist_init(struct gui_synclist * gui_list,
     gui_list->selection_color = NULL;
     gui_list->callback_get_item_kind = NULL;
     gui_list->callback_get_item_value = NULL;
+    gui_list->value_below = false;
+    gui_list->video_rows = false;
     gui_list->callback_get_item_range = NULL;
     gui_list->callback_item_is_playing = NULL;
     gui_list->callback_get_item_description = NULL;
+    gui_list->callback_get_item_subtitle = NULL;
     gui_list->callback_get_index_key = NULL;
     gui_list->callback_draw_status = NULL;
+    gui_list->callback_get_item_pane = NULL;
     gui_list->count_down = false;
     gui_list->unnumbered = false;
     gui_list->show_notes = false;
     gui_list->header = NULL;
+    gui_list->callback_child_texts = NULL;
+    gui_list->footer = NULL;
+    gui_list->empty_title = NULL;
+    gui_list->empty_hint = NULL;
     gui_list->generation = ++last_generation;
 }
 
@@ -597,6 +610,18 @@ void gui_synclist_set_description_callback(struct gui_synclist * lists,
     lists->callback_get_item_description = callback;
 }
 
+void gui_synclist_set_pane_callback(struct gui_synclist * lists,
+                                    list_get_pane callback)
+{
+    lists->callback_get_item_pane = callback;
+}
+
+void gui_synclist_set_child_texts_callback(struct gui_synclist * lists,
+                                           list_get_child_texts callback)
+{
+    lists->callback_child_texts = callback;
+}
+
 void gui_synclist_set_index_key_callback(struct gui_synclist * lists,
                                          list_get_name callback)
 {
@@ -707,6 +732,25 @@ static bool list_wheel_event(void)
 #endif
 }
 
+/* A frame of selection movement, which leaves the rows' contents alone. */
+static void draw_moved(struct gui_synclist *list)
+{
+    if (UNLIKELY(!list->parent[SCREEN_MAIN]))
+        return;
+    gui_synclist_layout(list);
+    list_render_draw_moved(list);
+}
+
+/* A wake with motion due: a frame of the list, of the pane beside it, or
+ * both. */
+static void draw_due(struct gui_synclist *list)
+{
+    if (UNLIKELY(!list->parent[SCREEN_MAIN]))
+        return;
+    gui_synclist_layout(list);
+    list_render_draw_due(list);
+}
+
 static void list_move(struct gui_synclist *list, int offset, bool wrap,
                       bool wheel)
 {
@@ -715,7 +759,7 @@ static void list_move(struct gui_synclist *list, int offset, bool wrap,
     int top = list->start_item[SCREEN_MAIN];
     gui_list_select_at_offset(list, offset, wrap);
     list_render_retarget(list, selection, top, offset, wheel);
-    gui_synclist_draw(list);
+    draw_moved(list);
 }
 
 static void list_page(struct gui_synclist *list, int direction)
@@ -730,19 +774,32 @@ bool gui_synclist_do_button(struct gui_synclist * lists, int *actionptr)
 {
     int action = *actionptr;
     static bool pgleft_allow_cancel = false;
-
-    /* A step count comes only with a wheel event. A button -- an accessory
-     * remote's up and down -- carries none and moves one row. */
-    unsigned int data = get_action_data();
-    bool wheel = list_wheel_event();
-    if (list_render_index_action(lists, actionptr, wheel, MAX(1, (data >> 24) & 0x7f)))
-        return true;
-    int next_item_modifier = button_apply_acceleration(data);
-    if (next_item_modifier < 1)
-        next_item_modifier = 1;
+    if (action != ACTION_NONE && action != ACTION_REDRAW && !IS_SYSEVENT(action))
+        list_render_child_input(lists);
 
     /* Repeat actions block list wraparound. */
     bool allow_wrap = lists->wraparound;
+
+    /* The wheel moves the list as stock's does, from the positions it
+     * turned: its event carries the detents, four positions each. A button
+     * -- an accessory remote's up and down -- moves one row. */
+    bool wheel = list_wheel_event();
+    int next = action == ACTION_STD_NEXT || action == ACTION_STD_NEXTREPEAT ?
+               1 : action == ACTION_STD_PREV || action == ACTION_STD_PREVREPEAT ?
+               -1 : 0;
+    if (wheel && next)
+    {
+        int detents = MAX(1, (get_action_data() >> 24) & 0x7f);
+        int rows;
+        bool repeat = action == ACTION_STD_NEXTREPEAT ||
+                      action == ACTION_STD_PREVREPEAT;
+        if (!list_render_wheel(lists, next * detents * 4, &rows) && rows)
+            list_move(lists, rows, allow_wrap && !repeat, wheel);
+        yield();
+        *actionptr = next > 0 ? ACTION_STD_NEXT : ACTION_STD_PREV;
+        return true;
+    }
+    int next_item_modifier = 1;
 
     switch (action)
     {
@@ -834,7 +891,7 @@ bool gui_synclist_do_button(struct gui_synclist * lists, int *actionptr)
         _gui_synclist_speak_item(lists, true);
     if (action == ACTION_NONE && list_render_motion_due(lists))
     {
-        gui_synclist_draw(lists);
+        draw_due(lists);
         return true;
     }
     {
@@ -900,13 +957,12 @@ bool list_do_action(int context, int timeout,
      * during get_action, and its dirty rectangles must reach the LCD. */
     if (!inhibited)
         ui_flush_dirty();
-    /* A settled list does not dirty the LCD. Submit the last frame so a
-     * wait for input still refreshes the panel. */
     if (*action == ACTION_NONE)
     {
-        if (list_render_motion_due(lists))
-            gui_synclist_draw(lists);
-        lcd_update();
+        if (!handled && list_render_motion_due(lists))
+            draw_due(lists);
+        if (!gui_synclist_moving(lists))
+            ui_idle_list_present();
     }
     return handled;
 }
@@ -1006,8 +1062,10 @@ bool simplelist_show_list(struct simplelist_info *info)
     gui_synclist_set_row_callbacks(&lists, info->get_kind, info->get_value,
                                    NULL);
     gui_synclist_set_range_callback(&lists, info->get_range);
+    lists.callback_get_item_subtitle = info->get_subtitle;
     gui_synclist_set_albumart_callback(&lists, info->get_albumart);
     gui_synclist_set_row_height(&lists, info->row_height);
+    lists.value_below = lists.video_rows = info->video_rows;
     if (info->selection_color)
         gui_synclist_set_sel_color(&lists, info->selection_color);
 
@@ -1026,9 +1084,13 @@ bool simplelist_show_list(struct simplelist_info *info)
     if (info->speak_onshow)
         gui_synclist_speak_item(&lists);
 
+    int context = info->page_with_left_right
+        ? CONTEXT_PAGED_LIST : CONTEXT_TREE;
+    if (info->fruit_nav && !info->page_with_left_right)
+        context |= CONTEXT_FRUIT_NAV;
     while(1)
     {
-        list_do_action(CONTEXT_TREE, info->timeout, &lists, &action);
+        list_do_action(context, info->timeout, &lists, &action);
 
         /* We must yield in this case or no other thread can run */
         if (info->timeout == TIMEOUT_NOBLOCK)
@@ -1119,6 +1181,8 @@ void simplelist_info_init(struct simplelist_info *info, char* title,
     info->scroll_all = false;
     info->hide_theme = false;
     info->speak_onshow = true;
+    info->page_with_left_right = false;
+    info->fruit_nav = false;
     info->wps_on_play = false;
     info->timeout = HZ/10;
     info->selection = 0;
@@ -1131,8 +1195,10 @@ void simplelist_info_init(struct simplelist_info *info, char* title,
     info->get_color = NULL;
     info->get_kind = NULL;
     info->get_value = NULL;
+    info->get_subtitle = NULL;
     info->get_range = NULL;
     info->get_albumart = NULL;
+    info->video_rows = false;
     info->row_height = 0;
     info->selection_color = NULL;
     info->callback_data = data;

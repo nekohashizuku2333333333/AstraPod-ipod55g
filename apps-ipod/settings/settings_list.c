@@ -40,11 +40,16 @@
 #include "backlight.h"
 #include "sound.h"
 #include "pcm_sink.h"
+#if defined(IPOD_6G) && CONFIG_CPU == S5L8702
+#include "piezo-pcm.h"
+#endif
 #include "pcm.h"
 #include "iap-usb.h"
 #include "settings.h"
+#include "settings/video_picture.h"
 #include "rbpaths.h"
 #include "settings_list.h"
+#include "system/time_zone.h"
 #include "usb.h"
 #include "audio.h"
 #include "power.h"
@@ -55,6 +60,7 @@
 #include "system/debug_log.h"
 #include "audio/playback.h"
 #include "widgets/list.h"
+#include "widgets/splash.h"
 #include "rbunicode.h"
 #include "audio/pcm_record.h"
 #include "audio/peak_meter.h"
@@ -523,11 +529,6 @@ struct eq_band_setting eq_defaults[EQ_NUM_BANDS] = {
     { EQ_FILTER_HIGH_SHELF, 16000, 7, 0 },
 };
 
-/* Item 0 is the hotkey button; 1..4 are the configurable rows at the bottom
-   of the WPS context menu. */
-static const int wps_context_menu_default = HK_CTX_SET(0, HOTKEY_LYRICS);
-static const int wps_select_default = HK_CTX_SET(0, HOTKEY_PREVIOUS_BROWSER);
-
 static const int tree_hotkey_default = HOTKEY_OFF;
 static const uint32_t context_hidden_default = 0;
 
@@ -716,26 +717,14 @@ static void debug_log_callback(bool on)
     debug_log_apply();
 }
 
-/* perform shuffle/unshuffle of the current playlist based on the boolean provided */
-static void shuffle_playlist_callback(bool shuffle)
+static void shuffle_playlist_callback(int mode)
 {
-    struct playlist_info *playlist = playlist_get_current();
-    if (playlist->started)
+    if (!playlist_set_shuffle_mode(mode))
     {
-        if ((audio_status() & AUDIO_STATUS_PLAY) == AUDIO_STATUS_PLAY)
-        {
-            replaygain_update();
-            if (shuffle)
-            {
-                playlist_randomise(playlist, current_tick, true);
-            }
-            else
-            {
-                playlist_sort(playlist, true);
-            }
-        }
+        global_settings.shuffle_mode = playlist_get_current()->shuffle_mode;
+        splash(HZ, ID2P(LANG_PLAYLIST_CONTROL_ACCESS_ERROR));
     }
-    iap_on_shuffle_state(shuffle);
+    settings_save();
 }
 
 static void repeat_mode_callback(int repeat)
@@ -761,6 +750,10 @@ static void qs_load_from_cfg(void *var, char *value)
         *item = NULL;
     else
     {
+        /* Enable EQ is no longer offered here; a slot that held it shows
+         * Brightness, so the Control Centre keeps its one tall column */
+        if (!strcmp(value, "eq enabled"))
+            value = "brightness";
         /* Only what the menu could have put there: the quick-setting skin
          * tokens read a slot without checking it again */
         *item = find_setting_by_cfgname(value);
@@ -873,8 +866,10 @@ const struct settings_list settings[] = {
 
 
     /* playback */
-    OFFON_SETTING(F_CB_ON_SELECT_ONLY|F_CB_ONLY_IF_CHANGED, playlist_shuffle,
-                  LANG_SHUFFLE, false, "shuffle", shuffle_playlist_callback),
+    CHOICE_SETTING(F_CB_ON_SELECT_ONLY|F_CB_ONLY_IF_CHANGED, shuffle_mode,
+                   LANG_SHUFFLE, SHUFFLE_OFF, "shuffle", "off,on,albums",
+                   shuffle_playlist_callback, NUM_SHUFFLE_MODES,
+                   ID2P(LANG_OFF), ID2P(LANG_FRUIT_SONGS), ID2P(LANG_ALBUMS)),
 
     CHOICE_SETTING(F_CB_ON_SELECT_ONLY|F_CB_ONLY_IF_CHANGED, repeat_mode,
                    LANG_REPEAT, REPEAT_OFF, "repeat", "off,all,one,shuffle"
@@ -948,13 +943,20 @@ const struct settings_list settings[] = {
                   "show background tasks", NULL),
     OFFON_SETTING(0, show_working, LANG_SHOW_WORKING, true,
                   "show working", NULL),
+    CUSTOM_SETTING(0, time_zone, LANG_FRUIT_TIME_ZONE, TIME_ZONE_DEFAULT, "time zone",
+                   time_zone_cfg_load, time_zone_cfg_write,
+                   time_zone_cfg_changed, time_zone_cfg_default),
 #ifdef HAVE_USB_PODLINK
+    OFFON_SETTING(0, follow_computer_zone, LANG_FOLLOW_COMPUTER_ZONE, true,
+                  "follow computer time zone", NULL),
     OFFON_SETTING(0, sync_time_from_computer, LANG_SYNC_COMPUTER_TIME, true,
                   "sync time from computer", NULL),
 #endif
     CHOICE_SETTING(0, timeformat, LANG_TIMEFORMAT, 1,
         "time format", "24hour,12hour", NULL, 2,
         ID2P(LANG_24_HOUR_CLOCK), ID2P(LANG_12_HOUR_CLOCK)),
+    OFFON_SETTING(0, time_in_title, LANG_FRUIT_TIME_IN_TITLE, false,
+                  "time in title", NULL),
     OFFON_SETTING(0,show_icons, LANG_SHOW_ICONS ,true,"show icons", NULL),
     OFFON_SETTING(0,show_debug_menu, LANG_SHOW_DEBUG_MENU, false,
                   "show debug menu", NULL),
@@ -1204,6 +1206,42 @@ const struct settings_list settings[] = {
                    "sort images", "alpha,reverse,newest", NULL, 3,
                    ID2P(LANG_SORT_ALPHA), ID2P(LANG_SORT_ALPHA_REVERSE),
                    ID2P(LANG_SORT_DATE_REVERSE)),
+    TABLE_SETTING(F_TIME_SETTING | F_ALLOW_ARBITRARY_VALS, photo_duration,
+                  LANG_TIME_PER_SLIDE, 3, "photo duration", NULL, UNIT_SEC,
+                  NULL, NULL, NULL, 6, 0, 2, 3, 5, 10, 20),
+    CHOICE_SETTING(0, photo_transition, LANG_PHOTO_TRANSITION, 6,
+                   "photo transition",
+                   "off,fade,slide,black,zoom,center,random",
+                   NULL, 7, ID2P(LANG_PHOTO_NONE), ID2P(LANG_PHOTO_FADE),
+                   ID2P(LANG_PHOTO_WIPE), ID2P(LANG_PHOTO_BLACK),
+                   ID2P(LANG_PHOTO_ZOOM), ID2P(LANG_PHOTO_CENTER),
+                   ID2P(LANG_RANDOM)),
+    OFFON_SETTING(0, photo_repeat, LANG_PHOTO_REPEAT, false, "photo repeat", NULL),
+    CHOICE_SETTING(0, photo_music, LANG_PHOTO_MUSIC, 0,
+                   "photo music", "none,now playing,on-the-go", NULL, 3,
+                   ID2P(LANG_OFF), ID2P(LANG_NOW_PLAYING), ID2P(LANG_PHOTO_OTG)),
+    OFFON_SETTING(0, photo_shuffle, LANG_PHOTO_SHUFFLE, false,
+                  "photo shuffle", NULL),
+    CHOICE_SETTING(0, media_tv_out, LANG_MEDIA_TV_OUT, 0,
+                   "media tv out", "off,ask,on", NULL, 3,
+                   ID2P(LANG_OFF), ID2P(LANG_MEDIA_ASK), ID2P(LANG_ON)),
+    CHOICE_SETTING(0, media_tv_signal, LANG_MEDIA_TV_SIGNAL, 1,
+                   "media tv signal", "ntsc,pal", NULL, 2,
+                   ID2P(LANG_MEDIA_NTSC), ID2P(LANG_MEDIA_PAL)),
+    CHOICE_SETTING(0, video_tv_screen, LANG_VIDEO_TV_SCREEN, 0,
+                   "video tv screen", "standard,widescreen", NULL, 2,
+                   ID2P(LANG_VIDEO_STANDARD), ID2P(LANG_VIDEO_WIDESCREEN)),
+    CHOICE_SETTING(0, video_picture_mode, LANG_VIDEO_PICTURE,
+                   VIDEO_PICTURE_FIT, "picture scaling",
+                   "fit,fill,stretch", NULL, VIDEO_PICTURE_COUNT,
+                   ID2P(LANG_VIDEO_PICTURE_FIT), ID2P(LANG_VIDEO_PICTURE_FILL),
+                   ID2P(LANG_VIDEO_PICTURE_STRETCH)),
+    OFFON_SETTING(0, video_alt_audio, LANG_VIDEO_ALT_AUDIO, false,
+                  "video alternate audio", NULL),
+    OFFON_SETTING(0, video_captions, LANG_VIDEO_CAPTIONS, false,
+                  "video captions", NULL),
+    OFFON_SETTING(0, video_subtitles, LANG_VIDEO_SUBTITLES, false,
+                  "video subtitles", NULL),
     CHOICE_SETTING(0, sort_playlists, LANG_SORT_PLAYLISTS, 0 ,
                    "sort playlists", "alpha,oldest,newest", treesort_callback, 3,
                    ID2P(LANG_SORT_ALPHA), ID2P(LANG_SORT_DATE),
@@ -1780,6 +1818,11 @@ const struct settings_list settings[] = {
                    ID2P(LANG_DISPLAY_FULL_PATH)),
 
 
+#if defined(IPOD_6G) && CONFIG_CPU == S5L8702
+    BOOL_SETTING(0, piezo_fallback, LANG_PIEZO_FALLBACK, false,
+                 "piezo without headphones", off_on,
+                 LANG_ON, LANG_OFF, piezo_pcm_enable),
+#endif
     CHOICE_SETTING(0, unplug_mode, LANG_HEADPHONE_UNPLUG, 2,
                    "pause on headphone unplug", "off,pause,pause and resume",
                    NULL, 3, ID2P(LANG_OFF), ID2P(LANG_PAUSE),
@@ -1934,10 +1977,6 @@ const struct settings_list settings[] = {
                    ID2P(LANG_MUSIC_BROWSER),
                    ID2P(LANG_RESUME_PLAYBACK), ID2P(LANG_SETTINGS)
                   ),
-    CUSTOM_SETTING(0, wps_select_action, LANG_WPS_SELECT_ACTION,
-                   &wps_select_default, "wps select action",
-                   wps_context_menu_load_from_cfg, wps_context_menu_write_to_cfg,
-                   wps_context_menu_is_changed, wps_context_menu_set_default),
 
     /* Re-buffers the artwork on change, so the now-playing screen switches
      * picture without waiting for the next track. Dynamic colours need no
@@ -2015,6 +2054,30 @@ const struct settings_list settings[] = {
     INT_SETTING(F_BANFROMQS, music_menu_sig, LANG_MUSIC_BROWSER, 0,
                 "music menu signature", UNIT_INT, 0, 0x7fffffff, 1,
                 NULL, NULL, NULL),
+    /* Fruit Company's own main menu and Music menu rows: Music, Radio,
+     * Photos, Podcasts, Videos, Extras and Shuffle Songs on the main menu,
+     * all of Music, as the stock firmware starts. Their checklists are the UI.
+     * Every bit of the main menu's is a row, the sign bit Playback Report. */
+    INT_SETTING(F_BANFROMQS, fruit_main_menu, LANG_MAIN_MENU, 0x20107081,
+                "fruit main menu", UNIT_INT, -0x7fffffff - 1, 0x7fffffff, 1,
+                NULL, NULL, NULL),
+    OFFON_SETTING(F_BANFROMQS, fruit_home_itunes_u, LANG_FRUIT_ITUNES_U,
+                  true, "fruit home itunes u", NULL),
+    INT_SETTING(F_BANFROMQS, fruit_music_menu, LANG_FRUIT_MUSIC_MENU, 0x7ff,
+                "fruit music menu", UNIT_INT, 0, 0x7fffffff, 1,
+                NULL, NULL, NULL),
+    /* Fruit Company's Settings > Sort By: Extras > Contacts in order of
+     * first or last name */
+    CHOICE_SETTING(0, contacts_sort, LANG_CONTACTS_SORT_BY, 0,
+                   "contacts sort", "first,last", NULL, 2,
+                   ID2P(LANG_CONTACTS_FIRST), ID2P(LANG_CONTACTS_LAST)),
+#ifdef HAVE_RECORDING
+    /* Fruit Company's Voice Memos > Quality: 22.05 or 44.1 kHz, mono */
+    CHOICE_SETTING(0, voice_memo_quality, LANG_FRUIT_QUALITY, 0,
+                   "voice memo quality", "low,high", NULL, 2,
+                   ID2P(LANG_FRUIT_QUALITY_LOW),
+                   ID2P(LANG_FRUIT_QUALITY_HIGH)),
+#endif
     /* Guest credits, mined out of the title and per-track artist tags. Off by
      * default: reading them is a guess at what a tag meant, and a library
      * whose owner did not ask for it should not grow rows out of one. Off,
@@ -2207,7 +2270,7 @@ const struct settings_list settings[] = {
                   qs_load_from_cfg, qs_write_to_cfg,
                   qs_is_changed, qs_set_default),
    CUSTOM_SETTING(0, qs_items[QUICKSCREEN_LEFT], LANG_LEFT_QS_ITEM,
-                  &global_settings.playlist_shuffle, "qs left",
+                  &global_settings.shuffle_mode, "qs left",
                   qs_load_from_cfg, qs_write_to_cfg,
                   qs_is_changed, qs_set_default),
    CUSTOM_SETTING(0, qs_items[QUICKSCREEN_RIGHT], LANG_RIGHT_QS_ITEM,
@@ -2255,12 +2318,6 @@ const struct settings_list settings[] = {
 #endif
 
 
-
-    CUSTOM_SETTING(0, context_wps,
-                   LANG_HOTKEY_WPS, /* lang string here is never actually used */
-                   &wps_context_menu_default, "context_wps",
-                   wps_context_menu_load_from_cfg, wps_context_menu_write_to_cfg,
-                   wps_context_menu_is_changed, wps_context_menu_set_default),
     CUSTOM_SETTING(0, hotkey_tree,
                    LANG_HOTKEY_FILE_BROWSER, /* lang string here is never actually used */
                    &tree_hotkey_default, "hotkey tree",
@@ -2335,6 +2392,7 @@ const struct settings_list settings[] = {
     OFFON_SETTING(0, spike_caption_scroll, LANG_SPIKE_CAPTION_SCROLL, false,
                   "spike caption scroll", NULL),
     OFFON_SETTING(0, animations, LANG_UI_ANIMATIONS, true, "animations", NULL),
+    /* The Native theme picker accepts built-in and custom names. */
     TEXT_SETTING(0, native_theme, "native theme", "scrim", NULL, NULL),
 };
 

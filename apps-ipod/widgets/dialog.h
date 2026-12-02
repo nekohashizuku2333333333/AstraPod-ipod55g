@@ -51,10 +51,50 @@ struct dialog_style
     int      button_border_radius;
     int      button_font;
     int      button_gap, button_pad_x, button_pad_y; /* confirmation layout */
+    bool     glass;                 /* Classic dark glossy panel            */
+    bool     popup;                 /* Classic 2009 navy glass modal alert  */
 };
 
-/* Resolve the active native modal tokens. */
+/* Whether the active native theme uses Classic / Fruit dialogs. */
+bool dialog_is_classic(void);
+
+/* Resolve the active native modal tokens (2009 navy alert under Classic). */
 void dialog_style_default(struct dialog_style *s);
+
+/* Resolve modal tokens for a brief dark glossy glass overlay under Classic;
+ * identical to dialog_style_default() under Scrim. */
+void dialog_style_glass(struct dialog_style *s);
+
+/* Classic shared modal chrome helpers (no-op or fallback under Scrim). */
+void dialog_draw_glass_panel(struct screen *screen, int x, int y,
+                             int w, int h, int r, bool opaque);
+void dialog_draw_popup_panel(struct screen *screen, int x, int y,
+                             int w, int h, bool opaque);
+#define DIALOG_POPUP_BUTTON_H 28
+#define DIALOG_POPUP_FOOTER_H (DIALOG_POPUP_BUTTON_H + 8)
+#define DIALOG_POPUP_PAIR_BUTTON_H 38
+#define DIALOG_POPUP_PAIR_FOOTER_H (DIALOG_POPUP_PAIR_BUTTON_H + 8)
+
+void dialog_draw_popup_pair_footer(struct screen *screen, int x, int y, int w,
+                                   const char *left_label,
+                                   const char *left_hint, bool left_arrow,
+                                   const char *right_label,
+                                   const char *right_hint, bool right_arrow,
+                                   int label_font, int hint_font);
+void dialog_draw_popup_single_footer(struct screen *screen, int x, int y,
+                                     int w, const char *label, const char *hint,
+                                     bool scrollable, int label_font, int hint_font);
+void dialog_draw_popup_action_row(struct screen *screen, int x, int y,
+                                  int w, int h, const char *key_text,
+                                  bool key_arrow_right, const char *action_text,
+                                  int key_font, int label_font);
+void dialog_draw_progress(struct screen *screen, int x, int y, int w, int h,
+                          int current, int total);
+void dialog_draw_shadow_text(struct screen *screen, int x, int y,
+                             const char *text, unsigned fg, unsigned shadow,
+                             int dy);
+/* Handle playback actions (PLAY/skip) inside modal dialogs. */
+bool dialog_handle_playback(int action);
 
 /* How much `style` takes out of the box on each side (the margin). Sizing code
  * (a measure() callback) uses this to convert a content size into a box size. */
@@ -220,6 +260,12 @@ struct dialog
 
     /* --- optional, set after dialog_init() --- */
     const char *motion_route; /* literal name in the frame-time trace */
+    /* Under Classic / Fruit themes, draw as a centred dark glossy panel with
+     * fade+zoom instead of the default light modal pop-up. */
+    bool  glass;
+    /* Under Classic / Fruit themes, take the full screen below the status bar
+     * with a horizontal slide (used by long list pickers: search, folders). */
+    bool  full_page;
     /* Drawn into `fb`, fb_w by fb_h, over whatever it holds, and shown by
      * present() after each repaint, instead of on the screen: for a page
      * the text viewer has turned sideways. NULL draws on the screen. */

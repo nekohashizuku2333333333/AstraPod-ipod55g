@@ -6,8 +6,12 @@
 
 #include "animation.h"
 #include "button.h"
+#include "hwscroll.h"
 #include "kernel.h"
 #include "lcd-vsync.h"
+#ifdef HAVE_LCD_VSYNC
+#include "lcd-te-s5l8702.h"
+#endif
 #include "system.h"
 
 #define CLOCK_HZ 1000000u
@@ -89,6 +93,41 @@ uint32_t ui_clock_phase(uint32_t clock)
     return known ? phase_of(clock, edge, period) : UINT32_MAX;
 }
 
+bool ui_present_refresh(uint32_t now, uint32_t *refresh)
+{
+    if (ui_hwscroll_latest(refresh))
+        return true;
+#ifdef HAVE_LCD_VSYNC
+    uint32_t edge, phase, slot;
+    bool known;
+    uint32_t period = period_q8(&edge, &known);
+    if (!known)
+        return false;
+    lcd_vsync_async_timing(NULL, &phase, &slot, NULL);
+    if (lcd_te_pending())
+    {
+        *refresh = slot - phase_of(slot, edge, period) + ((period + 128) >> 8);
+        return true;
+    }
+    if (phase == UINT32_MAX)
+        return false;
+    /* The transfer's phase counts from the rise before the one whose scan
+     * it ran ahead of. */
+    uint32_t whole = (period + 128) >> 8;
+    bool ahead = phase >= whole;
+    uint32_t started = ahead ? phase - whole : phase;
+    uint32_t rise = now - phase_of(now, edge, period);
+    if (now - rise < started)
+        rise -= whole;
+    *refresh = ahead ? rise : rise + whole;
+    return true;
+#else
+    (void)now;
+    (void)refresh;
+    return false;
+#endif
+}
+
 uint32_t ui_clock_start(void)
 {
     uint32_t now = USEC_TIMER, edge;
@@ -107,7 +146,7 @@ static void begin(struct ui_pace *pace, uint32_t start, unsigned frame,
                 ((!pace->async && pace->dma > period * 15 / 16) ||
                  pace->cost > cost_limit ||
                  pace->busy > period + period / 16);
-    pace->divisor = ui_te_pacing && half ? 2 : 1;
+    pace->divisor = ui_te_pacing && (half || pace->half_rate) ? 2 : 1;
     pace->start = start;
     pace->frame = frame;
     pace->late = pace->on_time = 0;
@@ -159,6 +198,8 @@ static void measure(struct ui_pace *pace, uint32_t cost, uint32_t period,
     pace->busy = busy;
     if (!ui_te_pacing)
         pace->offset = 0;
+    else if (pace->half_rate)
+        pace->late = pace->on_time = 0;
     else {
         bool late = cost > period * 15 / 16 ||
                     (!pace->async && dma > period * 15 / 16) ||
@@ -168,7 +209,7 @@ static void measure(struct ui_pace *pace, uint32_t cost, uint32_t period,
                 pace->divisor = 2;
                 pace->on_time = 0;
             }
-        } else if (pace->async && pace->recover_full_rate) {
+        } else if (pace->recover_full_rate && (pace->async || pace->recover_sync)) {
             /* A wheel gesture can slow down without starting a new animation.
              * Require spare time for four draws before resuming every TE. */
             pace->late = 0;
@@ -275,6 +316,25 @@ void ui_clock_sleep(int ticks)
         sleep(ticks);
     else
         yield();
+}
+
+void ui_clock_sleep_until(uint32_t deadline)
+{
+#ifdef SIMULATOR
+    /* A simulator has no panel wake interrupt. Yield through the last
+     * partial tick so presentation tests can measure individual refreshes. */
+    int32_t left;
+    while ((left = deadline - (uint32_t)USEC_TIMER) > 0)
+    {
+        long ticks = left / (CLOCK_HZ / HZ);
+        if (ticks >= 2)
+            sleep(ticks - 1);
+        else
+            yield();
+    }
+#else
+    ui_clock_sleep(ui_clock_wait_until(deadline));
+#endif
 }
 
 static struct ui_pace *site_pace(const void *site)

@@ -1,16 +1,19 @@
 /* Resident Cider receiver and bounded cache. Disk I/O stays on its worker. */
 #include "config.h"
+#include "ui/motion_schedule.h"
 #include "screens/playback/cider.h"
 #include "screens/playback/handoff.h"
 #include "screens/playback/cider_library.h"
 #include "screens/playback/cider_store.h"
 #include "audio.h"
+#include "input/action.h"
 #include "audio/spectrum_meter.h"
 #include "system/activity.h"
 #include "lcd.h"
 #include "powermgmt.h"
 #include "podlink.h"
 #include "screens/system/podlink_media.h"
+#include "screens/system/agents_background.h"
 #include "kernel.h"
 #include "thread.h"
 #include "system.h"
@@ -22,6 +25,8 @@
 #include "remote_log.h"
 #include "database/tagcache.h"
 #include "metadata/album_blur.h"
+#include "screens/covers/panel_perf.h"
+#include "system/hash.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,12 +39,15 @@
 #define CIDER_STORE_CAP CS_DEFAULT_CAP
 #endif
 /* How long a store hit holds back the USB request before racing it. */
+#define HOLD_PREVIEW (HZ / 25)
 #define HOLD_ACTIVE (HZ)
 #define HOLD_ASLEEP (5 * HZ / 2)
 static struct mutex cider_mutex;
 static struct cider_state state;
 static struct cider_cache cache;
 static struct cider_transfer transfer;
+static uint32_t cover_sent_us;
+static long track_sent_at;
 static bool initialized, active, disk_lookup, request_ready, disk_running;
 static volatile bool sleep_pause_due;
 static bool source_seen;
@@ -80,6 +88,16 @@ static char warm_keys[7 * 65], warm_tier[3];
 static bool warm_ready;
 static char commands[12][384];
 static struct cider_store store;
+static struct {
+    enum { TRACK_IDLE, TRACK_READ, TRACK_HIT, TRACK_MISS, TRACK_WRITE } state;
+    uint8_t key[32], data[CS_TRACK_BYTES];
+} track_cache;
+#define BULK_COVERS 6
+static bool host_bulk, store_writing;
+static uint32_t bulk_request;
+static unsigned int bulk_received, bulk_count, bulk_tier;
+static uint8_t bulk_key[32];
+static long bulk_at;
 static bool host_store, host_diag, ls_due, want_ready, list_req, list_ready, pin_on;
 static long hold_until, want_at, pin_at;
 static uint32_t list_cursor;
@@ -97,13 +115,15 @@ static uint32_t xs_request;
 static long xs_at;
 static bool xs_sent;
 static unsigned int ncommands, art_revision;
+static void (* volatile art_notify)(void);
 static unsigned char disk_data[CS_REC_MAX] CACHEALIGN_ATTR;
 static long disk_stack[DEFAULT_STACK_SIZE * 6 / sizeof(long)];
 static struct event_queue disk_queue;
+static unsigned int disk_thread_id;
 static volatile uint32_t status_word;
 _Static_assert(sizeof cache + sizeof transfer + sizeof disk_data +
                sizeof disk_stack + sizeof state + sizeof commands +
-               sizeof store + sizeof list_page + sizeof fills +
+               sizeof store + sizeof track_cache + sizeof list_page + sizeof fills +
                sizeof offers + sizeof acks + sizeof missed +
                sizeof list_items + sizeof modes + sizeof status_word + sizeof loading_request +
                sizeof diag + 4 * 1024 +
@@ -121,7 +141,21 @@ static void publish_status(void)
 static void pin_apply(void);
 static void store_text(const unsigned char *d, unsigned int n);
 static void background_start(void);
+static bool bulk_idle(void);
+static void bulk_cancel(void);
+static const char *tier_name(unsigned int t);
 static unsigned int store_record(char *record, unsigned int size);
+
+static void notify_art_ready(void)
+{
+    void (*fn)(void) = art_notify;
+    if (fn)
+        fn();
+    /* Active carousel motion polls every frame and wakes the loader directly;
+     * avoid posting BUTTON_REDRAW mid-scroll so the loop keeps partial damage. */
+    if (!fn || !ui_motion_active())
+        button_queue_post(BUTTON_REDRAW, 0);
+}
 
 static void cider_log(const char *format, ...)
 {
@@ -149,8 +183,24 @@ static bool valid_key(const char *key)
     return true;
 }
 
+static void cover_event(enum panel_perf_event event, const char *key,
+                        const char *tier, uint32_t elapsed)
+{
+    int t = cs_tier(tier);
+    if (t >= 0)
+        panel_perf_record(event, elapsed, fnv1a_str(key) & 0x3fffffffu, t);
+}
+
+static void cover_cancelled(void)
+{
+    if (transfer.active && !transfer.fill && request_tries)
+        cover_event(PP_ART_CANCEL, transfer.key, transfer.tier,
+                    clock_us() - cover_sent_us);
+}
+
 static void fail_art(void)
 {
+    cover_cancelled();
     cider_cache_fail(&cache, transfer.key, transfer.tier, current_tick, HZ);
     transfer.active = disk_lookup = request_ready = false;
     if (!strcmp(transfer.key, state.art) && !strcmp(transfer.tier, "L"))
@@ -179,6 +229,7 @@ static void reset(void)
     cider_library_reset();
     state.generation = state.library_generation = 0;
     host_live = live_reply = host_palette = false;
+    cover_cancelled();
     transfer.active = false;
     disk_lookup = request_ready = false;
     ncommands = grant = granted = cancel_request = 0;
@@ -186,6 +237,7 @@ static void reset(void)
     xs_count = 0; cancel_all = false;
     warm_keys[0] = 0; warm_ready = false;
     host_store = host_diag = want_ready = list_req = list_ready = false;
+    host_bulk = false; bulk_request = 0;
     art_ack_request = 0; build_changed = build_on;
     diag.build_state = diag.build_done = diag.build_total = 0;
     diag_at = ls_at = current_tick - 5 * HZ;
@@ -195,10 +247,71 @@ static void reset(void)
     button_queue_post(BUTTON_REDRAW, 0);
 }
 
+/* The current burst borrows the ordinary receive buffer while it is idle.
+ * Each frame may finish several small covers or carry part of one M cover. */
+static bool receive_bulk(const unsigned char *d, unsigned int n)
+{
+    if (n < 12 || !bulk_request || u32(d + 8) != bulk_request)
+        return true;                         /* an interrupted burst */
+    if (n > 16364 || !bulk_idle() || transfer.active || xs_count)
+        return false;
+    if (n == 12)
+    {
+        if (bulk_received) return false;
+        want_at = current_tick + (bulk_count ? -HZ : HZ);
+        bulk_request = 0;
+        return true;
+    }
+    unsigned int pos = 12;
+    bool dirty = false, valid = true;
+    while (n - pos >= 39)
+    {
+        const unsigned char *item = d + pos;
+        unsigned int t = item[32], total = item[33] | item[34] << 8;
+        unsigned int offset = item[35] | item[36] << 8;
+        unsigned int count = item[37] | item[38] << 8;
+        pos += 39;
+        if (t < CS_M || t > CS_XS || total != cs_payload_size(t) ||
+            offset != bulk_received || offset >= total || !count ||
+            count > total - offset || count > n - pos || bulk_count >= BULK_COVERS)
+        { valid = false; break; }
+        if (!offset)
+        {
+            memcpy(bulk_key, item, sizeof bulk_key);
+            bulk_tier = t;
+        }
+        else if (t != bulk_tier || memcmp(bulk_key, item, sizeof bulk_key))
+        { valid = false; break; }
+        memcpy(transfer.data + offset, d + pos, count);
+        bulk_received += count;
+        pos += count;
+        if (bulk_received == total)
+        {
+            char key[65];
+            cs_key_to_hex(bulk_key, key);
+            const char *tier = tier_name(t);
+            bool cached = cider_cache_find(&cache, key, tier) >= 0;
+            if (cider_cache_put(&cache, key, tier, transfer.data, total, true))
+            {
+                int slot = cider_cache_find(&cache, key, tier);
+                cache.slot[slot].bg = !cached;
+                dirty = true;
+            }
+            bulk_received = 0;
+            bulk_count++;
+        }
+    }
+    if (dirty)
+        queue_post(&disk_queue, 1, 0);
+    bulk_at = current_tick;
+    return valid && pos == n;
+}
+
 static bool receive(const struct podlink_message *m)
 {
     bool binary = m->type == PODLINK_BINARY && m->length >= 4 &&
-        (!memcmp(m->data, "CAR1", 4) || !memcmp(m->data, "CXS1", 4));
+        (!memcmp(m->data, "CAR1", 4) || !memcmp(m->data, "CXS1", 4) ||
+         !memcmp(m->data, "CFS1", 4));
     bool text = m->type == PODLINK_TEXT && m->length >= 3 &&
         (!memcmp(m->data, "CA\t", 3) || !memcmp(m->data, "CN\t", 3) ||
          !memcmp(m->data, "CK\t", 3) || !memcmp(m->data, "CL\t", 3) ||
@@ -207,6 +320,7 @@ static bool receive(const struct podlink_message *m)
          !memcmp(m->data, "CQ\t", 3) || !memcmp(m->data, "CB\t", 3) ||
          !memcmp(m->data, "CH\t", 3));
     if (!binary && !text) return false;
+    bool art_ready = false;
     mutex_lock(&cider_mutex);
     if (text && !memcmp(m->data, "CH\t", 3))
     {
@@ -233,6 +347,7 @@ static bool receive(const struct podlink_message *m)
         /* Bytes are returned only after the dedicated sink consumes them. */
         if (m->length > granted)
         {
+            cover_cancelled();
             transfer.active = false;
             cider_log("CIDER credit violation tick=%ld bytes=%lu credit=%lu",
                        current_tick, (unsigned long)m->length,
@@ -247,10 +362,15 @@ static bool receive(const struct podlink_message *m)
                                          state.generation, state.library_generation))
                 {
                     art_revision++;
-                    button_queue_post(BUTTON_REDRAW, 0);
+                    art_ready = true;
                     cider_log("page received tick=%ld bytes=%lu",current_tick,
                               (unsigned long)m->length);
                 }
+            }
+            else if (!memcmp(m->data, "CFS1", 4))
+            {
+                if (!receive_bulk(m->data, m->length))
+                    bulk_cancel();
             }
             else if (!memcmp(m->data, "CAR1", 4))
             {
@@ -262,6 +382,9 @@ static bool receive(const struct podlink_message *m)
                               (unsigned long)m->length - 28, result);
                 if (result > 0)
                 {
+                    if (!transfer.fill)
+                        cover_event(PP_ART_DONE, transfer.key, transfer.tier,
+                                    clock_us() - cover_sent_us);
                     if (host_diag) { art_ack_request = transfer.request; art_ack_bytes = transfer.total; }
                     /* Palette pixels are transient and do not wake the store. */
                     bool persist = strcmp(transfer.tier, "P") != 0;
@@ -279,7 +402,7 @@ static bool receive(const struct podlink_message *m)
                     if (transfer.fill)
                         cider_cache_demote(&cache, transfer.key, transfer.tier);
                     else
-                        button_queue_post(BUTTON_REDRAW, 0);
+                        art_ready = true;
                     pin_apply();
                     cider_log("CIDER art done tick=%ld req=%lu bytes=%lu",
                                current_tick, (unsigned long)transfer.request,
@@ -318,7 +441,7 @@ static bool receive(const struct podlink_message *m)
                     art_revision++;
                     dirty_at = current_tick;
                     if (disk_running) queue_post(&disk_queue, 1, 0);
-                    button_queue_post(BUTTON_REDRAW, 0);
+                    art_ready = true;
                 }
                 if (pos == m->length)
                 {
@@ -377,6 +500,7 @@ static bool receive(const struct podlink_message *m)
             host_store = host_diag = false;
             diag.build_state = 0;
             if (play_request) play_reply = -1;
+            cover_cancelled();
             transfer.active = false; ncommands = 0;
             xs_count = 0;
             memset(&modes, 0, sizeof modes);
@@ -417,6 +541,8 @@ static bool receive(const struct podlink_message *m)
     }
     publish_status();
     mutex_unlock(&cider_mutex);
+    if (art_ready)
+        notify_art_ready();
     return true;
 }
 
@@ -472,7 +598,7 @@ static unsigned int next(char *record, unsigned int size)
                      cancel_all ? 0ul : (unsigned long)cancel_request);
         cancel_request = 0; cancel_all = false;
     }
-    else if ((n = cider_library_next(record, size, state.generation)))
+    else if ((n = cider_library_next_list(record, size, state.generation)))
     {
         if (!granted) grant = CIDER_CREDIT;
         cider_log("page request tick=%ld %s", current_tick, record);
@@ -496,12 +622,18 @@ static unsigned int next(char *record, unsigned int size)
         xs_at = current_tick;
     }
     else if (transfer.active &&
-             !(disk_lookup && (diag.build_state == 2 || TIME_BEFORE(current_tick, hold_until))) &&
+             !(disk_lookup && ((diag.build_state == 2 && strcmp(transfer.tier, "XS")) ||
+                              TIME_BEFORE(current_tick, hold_until))) &&
              (request_ready || (hold_until && disk_lookup) ||
               TIME_AFTER(current_tick, request_at + 3 * HZ)))
     {
         if (request_tries++ < 3)
         {
+            if (request_tries == 1 && !transfer.fill)
+            {
+                cover_sent_us = clock_us();
+                cover_event(PP_ART_ISSUE, transfer.key, transfer.tier, 0);
+            }
             n = snprintf(record, size,
                          "cr\t%lu\t%lu\t%s\t%s\t%lu\t%d\t0",
                          (unsigned long)state.generation,
@@ -521,6 +653,17 @@ static unsigned int next(char *record, unsigned int size)
             cancel_request = transfer.request;
             fail_art();
         }
+    }
+    /* Keep the artwork lane ahead of album-track read-ahead. Give the
+     * panel one track request per second during a run of thumbnails. */
+    if (!n && state.generation &&
+        (!transfer.active || strcmp(transfer.tier, "XS") ||
+         TIME_AFTER(current_tick, track_sent_at + HZ)) &&
+        (n = cider_library_next_tracks(record, size, state.generation)))
+    {
+        track_sent_at = current_tick;
+        if (!granted) grant = CIDER_CREDIT;
+        cider_log("page request tick=%ld %s", current_tick, record);
     }
     if (!n && warm_ready && state.generation)
     {
@@ -593,6 +736,38 @@ static void miss_note(const char *key, const char *tier)
     missed[miss_next].until = current_tick + 30 * HZ;
     miss_next = (miss_next + 1) % ARRAYLEN(missed);
 }
+static void disk_foreground(bool foreground)
+{
+#ifdef HAVE_PRIORITY_SCHEDULING
+    if (disk_thread_id)
+        thread_set_priority(disk_thread_id,
+                            foreground ? PRIORITY_BUFFERING
+                                       : PRIORITY_BACKGROUND);
+#else
+    (void)foreground;
+#endif
+}
+
+static void disk_wake_foreground(void)
+{
+    if (!disk_running)
+        return;
+    disk_foreground(true);
+    if (queue_empty(&disk_queue))
+        queue_post(&disk_queue, 1, 0);
+}
+
+static bool disk_fg_pending(void)
+{
+    return nfills > 0 || (transfer.active && disk_lookup) ||
+           load_requested || track_cache.state == TRACK_READ;
+}
+
+static bool disk_bg_cancelled(void)
+{
+    return disk_usb_pending() || ui_motion_active() || disk_fg_pending();
+}
+
 static void fill_add(const char *key, const char *tier)
 {
     if (nfills >= ARRAYLEN(fills) || cider_cache_find(&cache, key, tier) >= 0)
@@ -601,7 +776,7 @@ static void fill_add(const char *key, const char *tier)
         if (!strcmp(fills[i].key, key) && fills[i].tier == cs_tier(tier)) return;
     snprintf(fills[nfills].key, sizeof fills[0].key, "%s", key);
     fills[nfills++].tier = cs_tier(tier);
-    queue_post(&disk_queue, 1, 0);
+    disk_wake_foreground();
 }
 static const char *tier_name(unsigned int t)
 {
@@ -665,6 +840,10 @@ static void store_text(const unsigned char *d, unsigned int n)
                        (unsigned long)state.generation);
         if (state.generation && n == (unsigned int)len && !memcmp(d, want, n))
             host_palette = true;
+        len = snprintf(want, sizeof want, "CF\t%lu\tartbulk1",
+                       (unsigned long)state.generation);
+        if (state.generation && n == (unsigned int)len && !memcmp(d, want, n))
+            host_bulk = true;
         unsigned char remote = cider_remote_parse((const char *)d, n, state.generation);
         if (remote && remote != state.remote)
         {
@@ -702,6 +881,7 @@ static bool begin_transfer(const char *key, const char *tier, bool fill)
     if (cider_cache_backoff(&cache, key, tier, current_tick)) return false;
     if (transfer.active)
     {
+        cover_cancelled();
         cancel_all |= cancel_request != 0;
         cancel_request = transfer.request;
     }
@@ -720,10 +900,15 @@ static bool begin_transfer(const char *key, const char *tier, bool fill)
     if (!local) diag.misses++;
     disk_lookup = local;
     request_ready = !local; request_tries = 0; request_at = current_tick;
-    hold_until = local ? current_tick +
-        (storage_disk_is_active() ? HOLD_ACTIVE : HOLD_ASLEEP) : 0;
+    hold_until = local ? current_tick + (!strcmp(tier, "XS") ? HOLD_PREVIEW :
+        storage_disk_is_active() ? HOLD_ACTIVE : HOLD_ASLEEP) : 0;
     if (!granted) grant = CIDER_CREDIT;
-    if (persist && disk_running) queue_post(&disk_queue, 1, 0);
+    if (persist && disk_running)
+    {
+        if (local) disk_wake_foreground();
+        else queue_post(&disk_queue, 1, 0);
+    }
+    if (request_ready || cancel_request || cancel_all) podlink_wake();
     return true;
 }
 
@@ -731,8 +916,33 @@ static bool begin_transfer(const char *key, const char *tier, bool fill)
  * fill, below any visible cover, which replaces the transfer), then fills the
  * host offered. Fills run only while the disk already spins and the UI idles;
  * nothing here wakes a sleeping disk. */
+/* Video playback is a plugin activity. Let local decoding, interaction,
+ * database work and existing foreground art use the device first. */
+static bool bulk_idle(void)
+{
+    enum current_activity activity = get_current_activity();
+    return state.remote == 3 && state.available && !ui_motion_active() &&
+           activity != ACTIVITY_PLUGIN && activity != ACTIVITY_VIDEOBROWSER &&
+           !(audio_status() & AUDIO_STATUS_PLAY) && !tagcache_is_busy() &&
+           !nfills && track_cache.state != TRACK_READ &&
+           TIME_AFTER(current_tick, get_action_tick() + 3 * HZ) &&
+           (build_on || storage_disk_is_active());
+}
+
+static void bulk_cancel(void)
+{
+    if (!bulk_request) return;
+    cancel_all |= cancel_request != 0;
+    cancel_request = bulk_request;
+    bulk_request = 0;
+    bulk_received = 0;
+}
+
 static void background_start(void)
 {
+    if (bulk_request && (!bulk_idle() || transfer.active || ncommands || xs_count ||
+                         TIME_AFTER(current_tick, bulk_at + 5 * HZ)))
+        bulk_cancel();
     if (!state.generation || transfer.active || ncommands || cancel_request ||
         cancel_all || xs_count) return;
     if (pin_on)
@@ -747,6 +957,8 @@ static void background_start(void)
         }
     }
     bool rufin_fill = state.remote == 3 && state.available && diag.build_state == 1;
+    if (host_bulk && state.remote == 3)
+        return;     /* negotiated bursts use store_record, below foreground */
     if (!host_store || !store.loaded || cs_busy(&store) ||
         (!storage_disk_is_active() && !build_on && !rufin_fill) ||
         (!build_on && TIME_BEFORE(current_tick, art_used_at + 3 * HZ)) ||
@@ -811,6 +1023,22 @@ static unsigned int store_record(char *record, unsigned int size)
         memmove(&acks[0], &acks[1], --nacks * sizeof acks[0]);
         return n;
     }
+    if (host_bulk && host_store && !bulk_request && bulk_idle() &&
+        !transfer.active && !xs_count && !store_writing && store.loaded &&
+        !cs_busy(&store) && (build_on || diag.build_state == 1) &&
+        snap.total <= store.cap && store.cap - snap.total >= 2560 &&
+        TIME_AFTER(current_tick, want_at + HZ / 4))
+    {
+        for (unsigned int i = 0; i < CIDER_SLOTS; i++)
+            if (cache.slot[i].length && cache.slot[i].dirty)
+                return 0;                 /* persist or defer the preceding covers */
+        bulk_request = ++next_request;
+        bulk_at = want_at = current_tick;
+        bulk_received = bulk_count = 0;
+        if (!granted) grant = CIDER_CREDIT;
+        return snprintf(record, size, "lb\t%lu\t%lu\t%lu", gen,
+                        (unsigned long)bulk_request, (unsigned long)(store.cap - snap.total));
+    }
     if (want_ready)
     {
         want_ready = false; want_at = current_tick;
@@ -850,9 +1078,11 @@ static void build_list(void)
     mutex_lock(&cider_mutex);
     cursor = list_cursor;
     mutex_unlock(&cider_mutex);
+    store.cancelled = disk_bg_cancelled;
     int next = cs_list(&store, cursor, list_items, ARRAYLEN(list_items), &n,
                        disk_data, sizeof disk_data);
-    if (disk_usb_pending()) return;
+    store.cancelled = disk_usb_pending;
+    if (next == CS_BUSY || disk_usb_pending()) return;
     mutex_lock(&cider_mutex);
     if (next < 0 || (uint32_t)next <= cursor) { next = 0; n = 0; }
     len = snprintf(list_page, sizeof list_page, "lv\t%lu\t%lu\t%lu\t%u\n",
@@ -875,6 +1105,7 @@ static void build_list(void)
 static bool read_store(const char *key, const char *tier, bool transfer_job,
                        uint32_t req)
 {
+    disk_foreground(true);
     uint8_t kb[32];
     const uint8_t *payload = NULL;
     unsigned int length = 0;
@@ -893,22 +1124,33 @@ static bool read_store(const char *key, const char *tier, bool transfer_job,
     bool ok = r == CS_OK && cider_cache_put(&cache, key, tier, payload, length, false);
     if (ok)
     {
-        diag.hits++; art_revision++; pin_apply(); button_queue_post(BUTTON_REDRAW, 0);
+        cover_event(PP_ART_HIT, key, tier, us);
+        diag.hits++; art_revision++; pin_apply();
         if (!strcmp(key, state.art))
             album_blur_request_wps();
     }
     else { diag.misses++; diag.build_state = 1; miss_note(key, tier); }
+    bool wake_usb = false;
     if (transfer_job && transfer.active && transfer.request == req && disk_lookup)
     {
         if (ok)
         {
-            if (request_tries) cancel_request = transfer.request;
+            if (request_tries)
+            {
+                cover_cancelled();
+                cancel_request = transfer.request;
+                wake_usb = true;
+            }
             transfer.active = false;
         }
-        else if (!request_tries) { request_ready = true; art_local_miss = true; }
+        else if (!request_tries) { request_ready = true; art_local_miss = true; wake_usb = true; }
         disk_lookup = false;
     }
     mutex_unlock(&cider_mutex);
+    if (ok)
+        notify_art_ready();
+    if (wake_usb)
+        podlink_wake();
     return ok;
 }
 
@@ -923,8 +1165,9 @@ static bool store_write_batch(void)
         unsigned int length = 0;
         bool bg = false;
         mutex_lock(&cider_mutex);
-        for (int i = 0; i < CIDER_SLOTS; i++)
-            if (cache.slot[i].length && cache.slot[i].dirty)
+        for (int i = 0; i < CIDER_SLOTS && nacks < ARRAYLEN(acks); i++)
+            if (cache.slot[i].length && cache.slot[i].dirty &&
+                (!cache.slot[i].bg || !host_bulk || state.remote != 3 || bulk_idle()))
             {
                 struct cider_slot *s = &cache.slot[i];
                 length = s->length; bg = s->bg;
@@ -932,14 +1175,18 @@ static bool store_write_batch(void)
                 snprintf(key, sizeof key, "%s", s->key);
                 snprintf(tier, sizeof tier, "%s", s->tier);
                 s->dirty = false;
+                store_writing = true;
                 break;
             }
         mutex_unlock(&cider_mutex);
-        if (length && (tagcache_is_busy() || !queue_empty(&disk_queue)))
+        if (length && (tagcache_is_busy() || !queue_empty(&disk_queue) ||
+                       ui_motion_active() || disk_fg_pending() ||
+                       (bg && host_bulk && state.remote == 3 && !bulk_idle())))
         {   /* the UI or the database needs the disk: write it next time */
             mutex_lock(&cider_mutex);
             int i = cider_cache_find(&cache, key, tier);
             if (i >= 0) { cache.slot[i].dirty = true; cache.slot[i].bg = bg; }
+            store_writing = false;
             mutex_unlock(&cider_mutex);
             break;
         }
@@ -950,8 +1197,14 @@ static bool store_write_batch(void)
         int r = t < 0 || !cs_key_from_hex(key, kb) ? CS_BAD :
                 cs_put(&store, kb, t, disk_data + CS_REC_HEAD, length,
                        disk_data, sizeof disk_data, &crc);
-        if (disk_usb_pending()) return false;
+        bool usb = disk_usb_pending();
         mutex_lock(&cider_mutex);
+        store_writing = false;
+        if (usb)
+        {
+            mutex_unlock(&cider_mutex);
+            return false;
+        }
         if (r == CS_OK || r == CS_DUP)
         {
             if (r == CS_OK) diag.writes++;
@@ -983,14 +1236,57 @@ static bool store_write_batch(void)
     return more;
 }
 
+/* Pack I/O runs outside cider_mutex. The mailbox holds one bounded page
+ * and keeps its buffers stable until the worker publishes the result. */
+static bool service_track_cache(void)
+{
+    mutex_lock(&cider_mutex);
+    int operation = track_cache.state;
+    mutex_unlock(&cider_mutex);
+    if (operation != TRACK_READ && operation != TRACK_WRITE)
+        return false;
+    int result;
+    if (operation == TRACK_READ)
+    {
+        const uint8_t *payload;
+        unsigned length;
+        result = cs_maybe(&store, track_cache.key, CS_TRACKS) ?
+            cs_get(&store, track_cache.key, CS_TRACKS, disk_data, sizeof disk_data,
+                   &payload, &length) : CS_MISS;
+        if (result == CS_OK)
+            memcpy(track_cache.data, payload, length);
+    }
+    else
+        result = cs_put(&store, track_cache.key, CS_TRACKS, track_cache.data,
+                        sizeof track_cache.data, disk_data, sizeof disk_data, NULL);
+    if (operation == TRACK_WRITE && result == CS_BUSY && cs_busy(&store))
+        return true;
+    mutex_lock(&cider_mutex);
+    track_cache.state = operation == TRACK_WRITE ? TRACK_IDLE :
+                        result == CS_OK ? TRACK_HIT : TRACK_MISS;
+    mutex_unlock(&cider_mutex);
+    return false;
+}
+
 static void disk_worker(void)
 {
-    bool more = false, was_busy = false;
+    bool more = false, more_fg = false, was_busy = false;
     long load_at = current_tick - HZ;
     for (;;)
     {
         struct queue_event ev;
-        queue_wait_w_tmo(&disk_queue, &ev, more ? HZ / 20 : HZ);
+        if (!more_fg)
+        {
+            mutex_lock(&cider_mutex);
+            if (!disk_fg_pending())
+                disk_foreground(false);
+            mutex_unlock(&cider_mutex);
+        }
+        queue_wait_w_tmo(&disk_queue, &ev,
+                         more_fg ? TIMEOUT_NOBLOCK : more ? HZ / 20 : HZ);
+        if (more_fg && ev.id == SYS_TIMEOUT)
+            yield();
+        more_fg = false;
         if (ev.id == SYS_USB_CONNECTED)
         {
             podlink_media_disconnect();
@@ -1003,8 +1299,9 @@ static void disk_worker(void)
             while (ev.id != SYS_USB_DISCONNECTED);
             mutex_lock(&cider_mutex);
             list_req = list_ready = false;
+            track_cache.state = TRACK_IDLE;
             mutex_unlock(&cider_mutex);
-            more = was_busy = false;
+            more = more_fg = was_busy = false;
             load_at = current_tick - 30 * HZ;
             continue;
         }
@@ -1019,6 +1316,7 @@ static void disk_worker(void)
             continue;
         }
         if (tagcache_is_busy()) continue;
+        bool defer_maintenance = ui_motion_active();
         bool active = storage_disk_is_active();
         char key[65], tier[3];
         bool lookup;
@@ -1027,24 +1325,37 @@ static void disk_worker(void)
         lookup = transfer.active && disk_lookup; req = transfer.request;
         snprintf(key, sizeof key, "%s", transfer.key);
         snprintf(tier, sizeof tier, "%s", transfer.tier);
-        bool dirty = false;
+        bool dirty = false, dirty_foreground = false;
         for (int i = 0; i < CIDER_SLOTS; i++)
-            dirty |= cache.slot[i].length && cache.slot[i].dirty;
-        bool wanted = lookup || nfills || load_requested || build_on || dirty;
+            if (cache.slot[i].length && cache.slot[i].dirty)
+            {
+                dirty = true;
+                dirty_foreground |= !cache.slot[i].bg;
+            }
+        bool track_read = track_cache.state == TRACK_READ;
+        bool track_write = !defer_maintenance && track_cache.state == TRACK_WRITE;
+        bool have_fills = nfills > 0;
+        bool fg_wanted = lookup || have_fills || load_requested || track_read;
+        bool wanted = fg_wanted || track_write ||
+                      (!defer_maintenance && (build_on || dirty));
         if (dirty && !active) diag.deferrals++;
         /* Foreground USB covers must eventually reach disk even when Cider
          * is the only source (no local music to keep the disk spinning). */
-        bool flush = dirty && TIME_AFTER(current_tick, dirty_at + HZ);
-        bool build = build_on || (state.remote == 3 && state.available && diag.build_state == 1);
+        bool flush = dirty_foreground && TIME_AFTER(current_tick, dirty_at + HZ);
+        bool build = build_on || (!host_bulk && state.remote == 3 &&
+                                  state.available && diag.build_state == 1);
         load_requested = false;
         mutex_unlock(&cider_mutex);
         /* Load when the disk already spins, or when the user's browsing
          * needs it (that spin-up is theirs, not a background wake). */
-        if (!store.loaded && (active || wanted) &&
-            !TIME_BEFORE(current_tick, load_at + HZ))
+        bool load = !store.loaded &&
+                    (wanted || (active && !defer_maintenance)) &&
+                    !TIME_BEFORE(current_tick, load_at + HZ);
+        if (load)
         {
             load_at = current_tick;
             diag.loads++;
+            disk_foreground(fg_wanted);
             int result = cs_load(&store, disk_data, sizeof disk_data,
                         (uint32_t)current_tick * 2654435761u + 0x5bd1e995u);
             if (disk_usb_pending()) continue;
@@ -1068,27 +1379,45 @@ static void disk_worker(void)
             mutex_unlock(&cider_mutex);
             if (!have) break;
             read_store(key, tier, false, 0);
+            yield();
+        }
+        bool track_more = false;
+        if (track_read && !disk_usb_pending())
+        {
+            disk_foreground(true);
+            track_more = (!store.loaded && !load) || service_track_cache();
         }
         if (disk_usb_pending()) continue;
         mutex_lock(&cider_mutex);
+        more_fg = store.loaded && disk_fg_pending();
+        if (!more_fg)
+            disk_foreground(false);
         bool busy = transfer.active || TIME_BEFORE(current_tick, art_used_at + HZ);
-        bool answer = list_req && !list_ready && (active || build || state.remote == 3);
+        bool answer = !more_fg && list_req && !list_ready && !ui_motion_active() &&
+                      (active || build || state.remote == 3);
         mutex_unlock(&cider_mutex);
+        if (more_fg) continue;
         active = storage_disk_is_active();
         if (answer && store.loaded) build_list();
         if (disk_usb_pending()) continue;
-        more = false;
-        if ((active || flush || build) && !busy && store.loaded)
+        more = track_more || (track_write && ((!store.loaded && !load) ||
+                                              service_track_cache()));
+        if ((active || flush || build || more) && !busy && store.loaded &&
+            !ui_motion_active())
         {
-            more = store_write_batch();
+            more |= store_write_batch();
             bool idle = TIME_AFTER(current_tick, art_used_at + 5 * HZ);
-            if (!queue_empty(&disk_queue)) continue;
+            if (!queue_empty(&disk_queue) || ui_motion_active() ||
+                disk_fg_pending())
+                continue;
+            store.cancelled = disk_bg_cancelled;
             more |= cs_maintain(&store, disk_data, sizeof disk_data, idle);
+            store.cancelled = disk_usb_pending;
             if (disk_usb_pending()) continue;
             if (was_busy && !cs_busy(&store)) snap_store();
             was_busy = cs_busy(&store);
         }
-        if (!more && queue_empty(&disk_queue)) cs_release(&store);
+        if (!more && !more_fg && queue_empty(&disk_queue)) cs_release(&store);
     }
 }
 
@@ -1173,7 +1502,8 @@ static bool resident_receive(const struct podlink_message *m)
         queue_post(&disk_queue, 1, 0);
         return true;
     }
-    return handoff_receive(m) || spectrum_receive(m) || receive(m);
+    return handoff_receive(m) || spectrum_receive(m) || receive(m) ||
+           agents_background_receive(m);
 }
 
 static unsigned int resident_next(char *record, unsigned int size)
@@ -1181,6 +1511,7 @@ static unsigned int resident_next(char *record, unsigned int size)
     bool refill = false;
     unsigned int n = podlink_media_next(record, size, &refill);
     if (refill) queue_post(&disk_queue, 1, 0);
+    if (!n) n = agents_background_next(record, size);
     if (!n) n = handoff_next(record, size);
     if (!n) n = next(record, size);
     return n ? n : spectrum_next(record, size);
@@ -1197,6 +1528,7 @@ static unsigned int resident_next_binary(unsigned char *out, unsigned int size,
 
 static void resident_reset(void)
 {
+    agents_background_reset();
     podlink_media_disconnect();
     if (disk_running) queue_post(&disk_queue, 1, 0);
     handoff_reset();
@@ -1223,9 +1555,10 @@ void cider_init(void)
     initialized = true;
     reset();
     podlink_set_resident(&consumer);
-    disk_running = create_thread(disk_worker, disk_stack,
+    disk_thread_id = create_thread(disk_worker, disk_stack,
                     sizeof disk_stack, 0, "cider-cache"
-                    IF_PRIO(, PRIORITY_BACKGROUND) IF_COP(, CPU)) != 0;
+                    IF_PRIO(, PRIORITY_BACKGROUND) IF_COP(, CPU));
+    disk_running = disk_thread_id != 0;
     if (!disk_running) queue_delete(&disk_queue);
 }
 
@@ -1384,20 +1717,26 @@ void cider_mode_set(int mode, int value)
 }
 void cider_cancel_art(void)
 {
+    bool wake = false;
     mutex_lock(&cider_mutex);
     if (xs_count && xs_sent)
     {
         cancel_all |= cancel_request != 0;
         cancel_request = xs_request;
+        wake = true;
     }
     xs_count = 0;
     if (transfer.active)
     {
+        cover_cancelled();
         cancel_all |= cancel_request != 0;
         cancel_request = transfer.request;
+        wake = true;
     }
     transfer.active = disk_lookup = request_ready = false;
     mutex_unlock(&cider_mutex);
+    if (wake)
+        podlink_wake();
 }
 bool cider_palette_supported(void)
 {
@@ -1418,8 +1757,13 @@ static bool request_art(const char *key, const char *tier, bool prefetch)
     bool palette = !strcmp(tier, "P");
     bool cover_in_flight = transfer.active && !transfer.fill &&
                            strcmp(transfer.tier, "P");
+    bool in_batch = false;
+    if (!strcmp(tier, "XS"))
+        for (unsigned i = 0; i < xs_count; i++)
+            in_batch |= !strcmp(xs_keys[i], key);
     bool started = false;
-    if ((!prefetch || (state.generation && (!transfer.active || transfer.fill))) &&
+    if (!in_batch &&
+        (!prefetch || (state.generation && (!transfer.active || transfer.fill))) &&
         (!palette || (host_palette && !cover_in_flight)) &&
         cider_cache_find(&cache, key, tier) < 0 &&
         (!transfer.active || strcmp(transfer.key, key) ||
@@ -1487,13 +1831,19 @@ bool cider_copy_art(const char *key, const char *tier, void *pixels,
 void cider_request_xs(const char *const *keys, unsigned int count)
 {
     if (!count || count > ARRAYLEN(xs_keys)) return;
+    /* Resident receive/next acquire cider_mutex while holding PodLink's
+     * service mutex. Read the negotiated limit before taking cider_mutex. */
+    unsigned int max_message = podlink_max_message();
+    unsigned int capacity = max_message > 16 ? (max_message - 16) / (2060 + 40) : 0;
     mutex_lock(&cider_mutex);
     if (xs_count && xs_sent && TIME_AFTER(current_tick, xs_at + 3 * HZ))
         finish_xs();
     if (!state.generation || xs_count)
     { mutex_unlock(&cider_mutex); return; }
-    for (unsigned int i = 0; i < count; i++)
+    for (unsigned int i = 0; i < count && xs_count < capacity; i++)
         if (valid_key(keys[i]) && cider_cache_find(&cache, keys[i], "XS") < 0 &&
+            !(transfer.active && !strcmp(transfer.tier, "XS") &&
+              !strcmp(transfer.key, keys[i])) &&
             !cider_cache_backoff(&cache, keys[i], "XS", current_tick))
         {
             if (store_local(keys[i], "XS")) fill_add(keys[i], "XS");
@@ -1506,7 +1856,10 @@ void cider_request_xs(const char *const *keys, unsigned int count)
         art_used_at = current_tick;
         if (!granted) grant = CIDER_CREDIT;
     }
+    bool wake = xs_count != 0;
     mutex_unlock(&cider_mutex);
+    if (wake)
+        podlink_wake();
 }
 
 /* context: a list route, or "" for none; the host then queues the list
@@ -1603,6 +1956,8 @@ void cider_page_open(const char *route)
     mutex_lock(&cider_mutex);
     cider_library_open(route);
     mutex_unlock(&cider_mutex);
+    if (*route)
+        podlink_wake();
 }
 
 bool cider_lyrics_matches(const char *id, uint32_t generation, uint32_t library)
@@ -1640,6 +1995,8 @@ bool cider_page_row(int index, struct cider_row *row)
     mutex_lock(&cider_mutex);
     bool have = cider_library_row(index, row);
     mutex_unlock(&cider_mutex);
+    if (!have)
+        podlink_wake();
     return have;
 }
 
@@ -1666,6 +2023,56 @@ bool cider_panel_album(int index, struct cider_row *row, uint32_t *revision)
     bool have = *revision && cider_connected() && cider_library_row(index, row);
     mutex_unlock(&cider_mutex);
     return have;
+}
+
+int cider_track_cache_read(const uint8_t key[32], void *page, size_t bytes)
+{
+    if (!disk_running || bytes > sizeof track_cache.data)
+        return -1;
+    int result = 0;
+    mutex_lock(&cider_mutex);
+    switch (track_cache.state)
+    {
+    case TRACK_HIT:
+    case TRACK_MISS:
+        if (!memcmp(track_cache.key, key, sizeof track_cache.key))
+        {
+            result = track_cache.state == TRACK_HIT ? 1 : -1;
+            if (result > 0)
+                memcpy(page, track_cache.data, bytes);
+            track_cache.state = TRACK_IDLE;
+            break;
+        }
+        /* The centre changed while the old page was on disk. */
+        /* fall through */
+    case TRACK_IDLE:
+        memcpy(track_cache.key, key, sizeof track_cache.key);
+        track_cache.state = TRACK_READ;
+        disk_wake_foreground();
+        break;
+    default:
+        break;
+    }
+    mutex_unlock(&cider_mutex);
+    return result;
+}
+
+bool cider_track_cache_write(const uint8_t key[32], const void *page, size_t bytes)
+{
+    if (!disk_running || bytes > sizeof track_cache.data)
+        return true;
+    mutex_lock(&cider_mutex);
+    bool queued = track_cache.state != TRACK_READ && track_cache.state != TRACK_WRITE;
+    if (queued)
+    {
+        memcpy(track_cache.key, key, sizeof track_cache.key);
+        memcpy(track_cache.data, page, bytes);
+        memset(track_cache.data + bytes, 0, sizeof track_cache.data - bytes);
+        track_cache.state = TRACK_WRITE;
+        queue_post(&disk_queue, 1, 0);
+    }
+    mutex_unlock(&cider_mutex);
+    return queued;
 }
 
 void cider_track_page_open(const char *route)
@@ -1753,6 +2160,7 @@ void cider_retain_art(const char *const *keys, unsigned int count,
     if (transfer.active && !keep_palette &&
         (!keep || strcmp(tier, transfer.tier)))
     {
+        cover_cancelled();
         cancel_all |= cancel_request != 0;
         cancel_request = transfer.request;
         transfer.active = disk_lookup = request_ready = false;
@@ -1777,6 +2185,12 @@ void cider_store_build(bool enable)
     if (disk_running) queue_post(&disk_queue, 1, 0);
 }
 bool cider_store_building(void) { return build_on; }
+void cider_set_art_notify(void (*fn)(void))
+{
+    int level = disable_irq_save();
+    art_notify = fn;
+    restore_irq(level);
+}
 bool cider_art_local(const char *key, const char *tier)
 {
     mutex_lock(&cider_mutex);
@@ -1794,13 +2208,98 @@ void cider_read_ahead(const char *const *keys, unsigned int count, const char *t
             store_local(keys[i], tier)) fill_add(keys[i], tier);
     mutex_unlock(&cider_mutex);
 }
+/* Both tiers must be enqueued together: a redraw replaces the window.
+ * Cache previews before large images so a disk hit can be drawn promptly. */
+static const char *const cover_previews[] = {"XS", "S", "L"};
+
+void cider_cover_read_ahead(const char *const *keys, unsigned count, unsigned full)
+{
+    mutex_lock(&cider_mutex);
+    nfills = 0;
+    for (unsigned i = 0; i < count; i++)
+    {
+        const char *key = keys[i];
+        if (!valid_key(key) || cider_cache_find(&cache, key, "M") >= 0)
+            continue;
+        bool ready = false, queued = false;
+        for (unsigned t = 0; t < ARRAYLEN(cover_previews); t++)
+        {
+            const char *tier = cover_previews[t];
+            ready = cider_cache_find(&cache, key, tier) >= 0;
+            if (ready)
+                break;
+            if (store_local(key, tier))
+            {
+                fill_add(key, tier);
+                queued = true;
+                break;
+            }
+        }
+        /* If only M exists, read it as the first visible image. */
+        if (!queued && !ready && store_local(key, "M"))
+            fill_add(key, "M");
+    }
+    /* Upgrade existing previews only after their neighbours can get art. */
+    for (unsigned i = 0; i < full; i++)
+    {
+        const char *key = keys[i];
+        if (valid_key(key) && store_local(key, "M"))
+            fill_add(key, "M");
+    }
+    if (!store.loaded && disk_running)
+    {
+        load_requested = true;
+        disk_wake_foreground();
+    }
+    mutex_unlock(&cider_mutex);
+}
+
+bool cider_cover_preview_local(const char *key)
+{
+    bool local = false;
+    mutex_lock(&cider_mutex);
+    for (unsigned t = 0; t < ARRAYLEN(cover_previews) && !local; t++)
+        local = cider_cache_find(&cache, key, cover_previews[t]) >= 0 ||
+                store_local(key, cover_previews[t]);
+    mutex_unlock(&cider_mutex);
+    return local;
+}
+
+bool cider_copy_cover_preview(const char *key, uint16_t pixels[32 * 32])
+{
+    bool found = false;
+    mutex_lock(&cider_mutex);
+    for (unsigned t = 0; t < ARRAYLEN(cover_previews); t++)
+    {
+        int slot = cider_cache_find(&cache, key, cover_previews[t]);
+        if (slot < 0)
+            continue;
+        unsigned dim = t == 0 ? 32 : t == 1 ? 56 : 240;
+        const unsigned char *src = cache.data + cache.slot[slot].offset + 12;
+        for (unsigned y = 0; y < 32; y++)
+            for (unsigned x = 0; x < 32; x++)
+            {
+                unsigned at = 2 * ((y * dim / 32) * dim + x * dim / 32);
+                pixels[y * 32 + x] = src[at] | src[at + 1] << 8;
+            }
+        cover_event(PP_ART_RAM, key, cover_previews[t], 0);
+        found = true;
+        break;
+    }
+    mutex_unlock(&cider_mutex);
+    return found;
+}
+
 unsigned int cider_read_ahead_count(unsigned int speed, unsigned int visible)
 {
     /* At least two frames of I/O coverage, and the measured worst read. Bound
-     * by both arena bytes and slot count. No finite window fixes low throughput. */
+     * by both arena bytes and slot count, reserving room for XS previews so
+     * M read-ahead cannot evict the visible window in a loop. */
     unsigned int us = MAX(diag.max_read_us, 34000u);
     unsigned int ahead = ((uint64_t)speed * us + 999999u) / 1000000u + 2;
-    unsigned int bytes = CIDER_RAM_BYTES - (pin_on ? cs_payload_size(CS_L) : 0);
-    unsigned int capacity = MIN(CIDER_SLOTS, bytes / (12 + 128 * 128 * 2));
+    unsigned int reserve = (pin_on ? cs_payload_size(CS_L) : 0) +
+                           16 * (12 + 32 * 32 * 2);
+    unsigned int bytes = CIDER_RAM_BYTES > reserve ? CIDER_RAM_BYTES - reserve : 0;
+    unsigned int capacity = MIN(CIDER_SLOTS - 8, bytes / (12 + 128 * 128 * 2));
     return MIN(ahead, capacity > visible ? capacity - visible : 0);
 }

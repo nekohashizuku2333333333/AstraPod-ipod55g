@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include "config.h"
+#include "ui/native_theme_runtime.h"
 #include "lang.h"
 #include "timefuncs.h"
 #include "font.h"
@@ -119,7 +120,7 @@ static int *field_limits(struct tm *tm, int field, unsigned *min, unsigned *max)
         case IDX_HOURS:   *max = 23;                  return &tm->tm_hour;
         case IDX_MINUTES:                             return &tm->tm_min;
         case IDX_SECONDS:                             return &tm->tm_sec;
-        case IDX_YEAR:    *min = 1; *max = 200;       return &tm->tm_year;
+        case IDX_YEAR:    *min = 100; *max = 137;       return &tm->tm_year;
         case IDX_MONTH:   *max = 11;                  return &tm->tm_mon;
         case IDX_DAY:     *min = 1;
                           *max = days_in_month(tm);   return &tm->tm_mday;
@@ -344,6 +345,34 @@ static int ts_on_action(struct dialog *d, int action, void *data)
     struct ts_edit *s = data;
     unsigned min, max;
     int *valptr;
+
+    if (ui_wheel_navigation())
+    {
+        if (action == ACTION_STD_OK && s->sel <= s->last_field)
+        {
+            s->sel = s->sel == s->last_field ? TS_CANCEL(s) + 1 :
+                                             s->sel + 1;
+            ts_say(s);
+            return DIALOG_CONTINUE;
+        }
+        if (action == ACTION_STD_CONTEXT)
+            action = ACTION_STD_OK;
+        if (action == ACTION_STD_PREV || action == ACTION_STD_NEXT ||
+            action == ACTION_STD_PREVREPEAT || action == ACTION_STD_NEXTREPEAT)
+        {
+            int delta = action == ACTION_STD_NEXT ||
+                        action == ACTION_STD_NEXTREPEAT ? 1 : -1;
+            if (s->sel <= s->last_field)
+                action = delta > 0 ? ACTION_SETTINGS_INC : ACTION_SETTINGS_DEC;
+            else
+            {
+                s->sel = s->sel == TS_CANCEL(s) ?
+                         TS_CANCEL(s) + 1 : TS_CANCEL(s);
+                ts_say(s);
+                return DIALOG_CONTINUE;
+            }
+        }
+    }
 
     switch (action)
     {

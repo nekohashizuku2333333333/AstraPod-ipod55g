@@ -53,6 +53,12 @@
 #include "settings/settings.h"
 #include "widgets/list.h"
 #include "dir.h"
+#if defined(ASTRAPOD_ROCK_COMPAT) && defined(HAVE_HW_H264)
+#include "plugins/rock_compat.h"
+#include "plugins/rock_video_log.h"
+#include "system/activity.h"
+#include "logfile.h"
+#endif
 #include "file.h"
 #include "panic.h"
 #include "crumbs.h"
@@ -133,6 +139,8 @@
  * flash through the S5L crypto block. None of it exists in a simulator. */
 #if defined(IPOD_6G) && !defined(SIMULATOR)
 #include "norboot-target.h"
+#include "piezo.h"
+#include "pcm-internal.h"
 #endif
 
 #include "iap.h"
@@ -492,6 +500,8 @@ static int buffering_callback(int action, struct gui_synclist *lists)
     simplelist_reset_lines();
 
     buffering_addline_used("pcm", bufsize - pcmbuf_free(), bufsize);
+    struct pcmbuf_counters pcm = pcmbuf_get_counters();
+    simplelist_addline("PCM underruns: %u", pcm.underruns);
     buffering_addline_used("alloc", audio_filebufused(), filebuflen);
     buffering_addline_used("real", d.buffered_data, filebuflen);
     buffering_addline_used("useful", d.useful_data, filebuflen);
@@ -1359,6 +1369,45 @@ static bool dbg_disk_info(void)
 
 #endif /* CONFIG_PLATFORM & PLATFORM_NATIVE -- the disk screens */
 
+#if defined(IPOD_6G) && CONFIG_CPU == S5L8702
+
+static const unsigned short piezo_test_hz[] = {
+    440, 660, 880, 1000, 1250, 1500, 1750, 2000, 2273, 2500, 3000, 3500, 4000
+};
+
+static const char *piezo_test_name(int item, void *data, char *buf, size_t len)
+{
+    (void)data;
+    snprintf(buf, len, "%u Hz", (unsigned int)piezo_test_hz[item]);
+    return buf;
+}
+
+static int piezo_test_action(int action, struct gui_synclist *list)
+{
+    if (action != ACTION_STD_OK)
+        return action;
+
+    if (pcm_is_playing())
+        splash(HZ, "Stop playback to test");
+    else
+        piezo_play(piezo_test_hz[gui_synclist_get_sel_pos(list)], 400);
+
+    return ACTION_REDRAW;
+}
+
+static bool dbg_piezo_tones(void)
+{
+    struct simplelist_info info;
+    simplelist_info_init(&info, "Piezo tone sweep",
+                         ARRAYLEN(piezo_test_hz), NULL);
+    info.get_name = piezo_test_name;
+    info.action_callback = piezo_test_action;
+    bool ret = simplelist_show_list(&info);
+    piezo_stop();
+    return ret;
+}
+#endif
+
 static int dircache_callback(int btn, struct gui_synclist *lists)
 {
     (void)lists;
@@ -1586,6 +1635,95 @@ static bool dbg_usb_info(void)
     info.timeout = HZ/2;
     return simplelist_show_list(&info);
 }
+
+#if defined(ASTRAPOD_ROCK_COMPAT) && defined(HAVE_HW_H264)
+static void video_probe_note(const char *path, const char *stage, int code)
+{
+    int fd = open(ROCK_VIDEO_LOG, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0)
+    {
+        logfile_printf(fd, "%s stage=%s code=%d\n", path, stage, code);
+        close(fd);
+    }
+}
+
+static bool video_probe_walk(char *path, unsigned depth)
+{
+    DIR *dir = depth < 8 ? opendir(path) : NULL;
+    if (!dir)
+    {
+        video_probe_note(path, "directory", -1);
+        return false;
+    }
+
+    size_t length = strlen(path);
+    struct dirent *entry;
+    bool usb = false;
+    while (!usb && (entry = readdir(dir)))
+    {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        int n = snprintf(path + length, MAX_PATH - length, "/%s", entry->d_name);
+        if (n >= MAX_PATH - (int)length)
+        {
+            path[length] = '\0';
+            video_probe_note(path, "path-too-long", -1);
+            continue;
+        }
+
+        if (dir_get_info(dir, entry).attribute & ATTR_DIRECTORY)
+            usb = video_probe_walk(path, depth + 1);
+        else
+        {
+            const char *ext = strrchr(entry->d_name, '.');
+            if (ext && (!strcasecmp(ext, ".mp4") || !strcasecmp(ext, ".m4v")))
+            {
+                int result = rock_probe_video(path, NULL);
+                usb = usb_exclusive_storage();
+                if (!usb)
+                    video_probe_note(path, "module-return", result);
+            }
+        }
+        path[length] = '\0';
+        if (!usb)
+            usb = default_event_handler(get_action(CONTEXT_STD, TIMEOUT_NOBLOCK))
+                == SYS_USB_CONNECTED;
+    }
+    closedir(dir);
+    return usb;
+}
+
+static bool dbg_video_probe(void)
+{
+    static bool running;
+    if (running || get_current_activity() == ACTIVITY_PLUGIN)
+        return false;
+    if (usb_exclusive_storage())
+        return true;
+
+    int fd = open(ROCK_VIDEO_LOG, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0)
+    {
+        splash(HZ, "Cannot open video-probe.log");
+        return false;
+    }
+    logfile_printf(fd, "\nVideo probe begin: /Videos\n");
+    close(fd);
+
+    running = true;
+    if (audio_status())
+        audio_stop();
+    char path[MAX_PATH] = "/Videos";
+    bool usb = video_probe_walk(path, 0);
+    running = false;
+    if (!usb)
+    {
+        video_probe_note(path, "probe-end", 0);
+        splash(HZ, "See video-probe.log");
+    }
+    return usb;
+}
+#endif
 
 /* The USB log (usb_log.h), newest first, appended to USB_LOG_FILE for as long
  * as this screen is open. Open it before plugging in, or switch on Write
@@ -2453,6 +2591,9 @@ static const struct {
         { "Beat analysis", beat_debug_screen, false, NULL },
         { "Beat tap", spike_tap_screen, false, NULL },
         { "Sound probe", probe_debug_screen, false, NULL },
+#if defined(IPOD_6G) && CONFIG_CPU == S5L8702
+        { "Piezo tone sweep", dbg_piezo_tones, false, NULL },
+#endif
 #ifdef PM_DEBUG
         { "pm histogram", peak_meter_histogram, true, NULL },
 #endif /* PM_DEBUG */
@@ -2478,6 +2619,9 @@ static const struct {
 #ifdef HAVE_USBSTACK
         { "USB info", dbg_usb_info, false, NULL },
         { "USB log", dbg_usb_log, false, NULL },
+#if defined(ASTRAPOD_ROCK_COMPAT) && defined(HAVE_HW_H264)
+        { "Video probe", dbg_video_probe, false, NULL },
+#endif
         { "USB host probe", dbg_usb_host_probe, false, NULL },
 #endif
 #if defined(USB_ENABLE_AUDIO)

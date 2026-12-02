@@ -25,9 +25,9 @@
  *     the retained image rather than blanking the screen.
  *
  * Memory: one block holds both the file-name list and the decoded image,
- * carved up by get_pic_list() advancing `buf` past the list. Album art tries
- * the app buffer first, which leaves playback alone; a file, or a cover too
- * large for it, takes a core_alloc_maximum() block. That is pinned for the
+ * carved up by get_pic_list() advancing `buf` past the list. Album art and
+ * photos try the app buffer first to keep audio playing.
+ * Other files and images too large for that use a core_alloc_maximum() block. That is pinned for the
  * whole session, so a USB connect would deadlock on it -- iv_usb_inserted()
  * drops it from the USB thread before that can happen, and the viewer takes
  * it back if no USB session follows (a charger).
@@ -47,6 +47,7 @@
 #include "string-extra.h"   /* strlcpy */
 #include <stdlib.h>
 #include "config.h"
+#include "ui/native_theme_runtime.h"
 #include "system.h"          /* MIN, MAX */
 #include "dir.h"             /* the folder read when the browser cache is not it */
 #include "lcd.h"
@@ -56,6 +57,7 @@
 #include "logf.h"
 #include "button.h"
 #include "input/agents_shortcut.h"
+#include "input/action.h"
 #include "input/remote_menu.h"
 #include "lang.h"            /* str(), LANG_* */
 #include "settings/settings.h"        /* global_settings, set_option/int/bool, ID2P */
@@ -63,7 +65,7 @@
 #include "widgets/splash.h"
 #include "draw/viewport.h"        /* viewportmanager_theme_* */
 #include "draw/screen_access.h"   /* screens[] */
-#include "widgets/menu.h"            /* do_menu, MENUITEM_STRINGLIST */
+#include "widgets/menu.h"            /* do_menu, MENUITEM_FUNCTION */
 #include "system/activity.h"
 #include "system/shutdown.h"
 #include "ui/retained.h"
@@ -387,7 +389,7 @@ static int change_filename(int direct)
 
     if (entries == 0)
     {
-        splash(HZ * 2, "No supported files");
+        splash(HZ * 2, ID2P(LANG_IV_NO_SUPPORTED_FILES));
         return PLUGIN_ERROR;
     }
 
@@ -622,6 +624,7 @@ static void set_pan_mode(struct image_info *info, bool on)
 static int scroll_bmp(struct image_info *info, struct ui_scene *scene)
 {
     static long ss_timeout = 0;
+    bool pan_horizontal = false;
 
     int button;
 
@@ -685,6 +688,22 @@ static int scroll_bmp(struct image_info *info, struct ui_scene *scene)
         }
 
         iv_running_slideshow = false;
+
+        if (ui_wheel_navigation())
+        {
+            int key = button & ~BUTTON_REPEAT;
+            if (key == IMGVIEW_PAN_UP || key == IMGVIEW_PAN_DOWN)
+            {
+                if (!iv_pan_mode)
+                    button = key == IMGVIEW_PAN_UP ? IMGVIEW_LEFT : IMGVIEW_RIGHT;
+                else if (pan_horizontal)
+                    button = (key == IMGVIEW_PAN_UP ? IMGVIEW_LEFT : IMGVIEW_RIGHT)
+                             | (button & BUTTON_REPEAT);
+            }
+            else if (iv_pan_mode && button == (BUTTON_SELECT | BUTTON_REL) &&
+                     iv_lastbutton == BUTTON_SELECT)
+                pan_horizontal = !pan_horizontal;
+        }
 
         switch(button)
         {
@@ -991,7 +1010,7 @@ static int load_and_show(char *filename, struct image_info *info,
         if (imgdec == NULL)
         {
             logf("image viewer: no decoder for type %d", image_type);
-            splash(HZ * 2, "Unsupported file");
+            splash(HZ * 2, ID2P(LANG_VIEWER_UNSUPPORTED_FILE));
             return PLUGIN_ERROR;
         }
     }
@@ -1024,7 +1043,7 @@ static int load_and_show(char *filename, struct image_info *info,
     {
         if (iv_app_buf)
             return PLUGIN_OUTOFMEM;     /* image_viewer() retries in the heap */
-        splash(HZ * 2, "Image too large");
+        splash(HZ * 2, ID2P(LANG_IV_TOO_LARGE));
         file_pt[curfile] = NULL;
         return change_filename(direction);
     }
@@ -1034,7 +1053,7 @@ static int load_and_show(char *filename, struct image_info *info,
         return change_filename(direction);
     }
     else if (status == PLUGIN_ABORT) {
-        splash(HZ, "Cancelled");
+        splash(HZ, ID2P(LANG_CANCEL));
         return PLUGIN_OK;
     }
 
@@ -1059,7 +1078,7 @@ static int load_and_show(char *filename, struct image_info *info,
         {
             if (iv_app_buf)
                 return PLUGIN_OUTOFMEM;
-            splash(HZ * 2, "Image too large");
+            splash(HZ * 2, ID2P(LANG_IV_TOO_LARGE));
             file_pt[curfile] = NULL;
             return change_filename(direction);
         }
@@ -1109,7 +1128,7 @@ static int load_and_show(char *filename, struct image_info *info,
              * is kept; stopping the first decode leaves the viewer. */
             if (!shown || !iv_fit_width || ds == DS_FIT)
             {
-                splash(HZ, "Cancelled");
+                splash(HZ, ID2P(LANG_CANCEL));
                 return PLUGIN_OK;
             }
             ds = DS_FIT;
@@ -1247,50 +1266,76 @@ static void iv_menu_end(void)
     lcd_set_background(LCD_BLACK);
 }
 
+/* Zoom leaves the menu for its list, which the decode loop answers. Pan and
+ * Slideshow change in place, and Slideshow Time opens its picker; the menu
+ * stays up until Menu leaves it. */
+static int iv_menu_zoom(void)
+{
+    return IV_MENU_ZOOM;
+}
+
+static int iv_menu_pan(void)
+{
+    iv_pan_mode = !iv_pan_mode;
+    return 0;
+}
+
+static int iv_menu_slideshow(void)
+{
+    iv_slideshow_enabled = !iv_slideshow_enabled;
+    return 0;
+}
+
+static const char *iv_on_off(bool on, int *voice)
+{
+    *voice = on ? LANG_ON : LANG_OFF;
+    return str(*voice);
+}
+
+static const char *iv_pan_value(void *param, int *voice)
+{
+    (void)param;
+    return iv_on_off(iv_pan_mode, voice);
+}
+
+static const char *iv_slideshow_value(void *param, int *voice)
+{
+    (void)param;
+    return iv_on_off(iv_slideshow_enabled, voice);
+}
+
+static int iv_menu_slideshow_time(void)
+{
+    /* true when USB took over the screen */
+    return set_int(str(LANG_SLIDESHOW_TIME), "s", UNIT_SEC,
+                   &iv_settings.ss_timeout, NULL, 1,
+                   SS_MIN_TIMEOUT, SS_MAX_TIMEOUT, NULL)
+           ? MENU_ATTACHED_USB : 0;
+}
+
+MENUITEM_FUNCTION(iv_zoom_item, MENU_FUNC_CHECK_RETVAL, ID2P(LANG_ZOOM),
+                  iv_menu_zoom, NULL, Icon_NOICON);
+MENUITEM_FUNCTION(iv_pan_item, 0, ID2P(LANG_IV_PAN),
+                  iv_menu_pan, NULL, Icon_NOICON,
+                  .settings = {.value = iv_pan_value});
+MENUITEM_FUNCTION(iv_slideshow_item, 0, ID2P(LANG_SLIDESHOW_MODE),
+                  iv_menu_slideshow, NULL, Icon_NOICON,
+                  .settings = {.value = iv_slideshow_value});
+MENUITEM_FUNCTION(iv_slideshow_time_item, MENU_FUNC_CHECK_RETVAL,
+                  ID2P(LANG_SLIDESHOW_TIME), iv_menu_slideshow_time, NULL,
+                  Icon_NOICON);
+MAKE_MENU(iv_menu, ID2P(LANG_IMAGE_VIEWER), NULL, Icon_NOICON,
+          &iv_zoom_item, &iv_pan_item, &iv_slideshow_item,
+          &iv_slideshow_time_item);
+
 /* Returns MENU_ATTACHED_USB if the viewer must leave, IV_MENU_ZOOM for the
  * Zoom row, otherwise 0. */
 static int show_menu(void)
 {
     int result;
 
-    enum menu_id
-    {
-        MIID_ZOOM = 0,
-        MIID_PAN,
-        MIID_TOGGLE_SS_MODE,
-        MIID_CHANGE_SS_MODE,
-    };
-
-    MENUITEM_STRINGLIST(menu, ID2P(LANG_IMAGE_VIEWER), NULL,
-                        ID2P(LANG_ZOOM),
-                        ID2P(LANG_IV_PAN),
-                        ID2P(LANG_SLIDESHOW_MODE),
-                        ID2P(LANG_SLIDESHOW_TIME));
-
-    static const struct opt_items off_on[2] = {
-        { STR(LANG_OFF) },
-        { STR(LANG_ON) },
-    };
-
     iv_menu_begin();
-    result = do_menu(&menu, NULL, NULL, false);
-
-    switch (result)
-    {
-        case MIID_PAN:
-            set_option(str(LANG_IV_PAN), &iv_pan_mode, RB_BOOL,
-                       off_on, 2, NULL);
-            break;
-        case MIID_TOGGLE_SS_MODE:
-            set_option(str(LANG_SLIDESHOW_MODE), &iv_slideshow_enabled, RB_BOOL,
-                       off_on, 2, NULL);
-            break;
-        case MIID_CHANGE_SS_MODE:
-            set_int(str(LANG_SLIDESHOW_TIME), "s", UNIT_SEC,
-                    &iv_settings.ss_timeout, NULL, 1,
-                    SS_MIN_TIMEOUT, SS_MAX_TIMEOUT, NULL);
-            break;
-    }
+    result = do_menu(&iv_menu, NULL, NULL, false);
     iv_menu_end();
 
     /* USB arriving while the menu was up has freed the buffer, so the caller
@@ -1298,7 +1343,7 @@ static int show_menu(void)
      * caller has to act on; everything else is a setting it redraws for. */
     if (result == MENU_ATTACHED_USB)
         return MENU_ATTACHED_USB;
-    return (result == MIID_ZOOM) ? IV_MENU_ZOOM : 0;
+    return (result == IV_MENU_ZOOM) ? IV_MENU_ZOOM : 0;
 }
 
 /* The Zoom list: the whole picture first, then each integer rung from the
@@ -1411,7 +1456,7 @@ int image_viewer(const char *file)
     {
         if (!find_album_art(&offset, &filesize, &status))
         {
-            splash(HZ * 2, "Could not open the file");
+            splash(HZ * 2, ID2P(LANG_VIEWER_CANT_OPEN_FILE));
             return GO_TO_PREVIOUS;
         }
         is_album_art = true;
@@ -1422,7 +1467,7 @@ int image_viewer(const char *file)
         strlcpy(np_file, file, sizeof(np_file));
         if ((status = get_image_type(np_file, false)) == IMAGE_UNKNOWN)
         {
-            splash(HZ * 2, "Unsupported file");
+            splash(HZ * 2, ID2P(LANG_VIEWER_UNSUPPORTED_FILE));
             return GO_TO_PREVIOUS;
         }
     }
@@ -1430,12 +1475,11 @@ int image_viewer(const char *file)
     ui_scene_open_page(&scene, "image-viewer-push");
     splashf(0, "%s", str(LANG_WAIT));
 
-    /* A cover is small enough for the app buffer, and that keeps the music
-     * playing. */
-    if (!iv_take_buffer(is_album_art))
+    /* Use the app buffer to leave the playback queue alive behind photos. */
+    if (!iv_take_buffer(true))
     {
         ui_scene_cancel(&scene);
-        splash(HZ * 2, "Out of memory");
+        splash(HZ * 2, ID2P(LANG_OUT_OF_MEMORY));
         return GO_TO_PREVIOUS;
     }
 
@@ -1459,7 +1503,7 @@ int image_viewer(const char *file)
         remove_event(SYS_EVENT_USB_INSERTED, iv_usb_inserted);
         browser_unlock_cache(browser_get_context());
         ui_scene_cancel(&scene);
-        splash(HZ * 2, "No supported files");
+        splash(HZ * 2, ID2P(LANG_IV_NO_SUPPORTED_FILES));
         return GO_TO_PREVIOUS;
     }
 
@@ -1483,11 +1527,18 @@ int image_viewer(const char *file)
             iv_release_buffer();
             if (!iv_take_buffer(false))
             {
-                splash(HZ * 2, "Out of memory");
+                splash(HZ * 2, ID2P(LANG_OUT_OF_MEMORY));
                 condition = PLUGIN_ERROR;
                 break;
             }
-            get_pic_list(true);
+            curfile = -1;
+            entries = 0;
+            get_pic_list(is_album_art);
+            if (entries == 0)
+            {
+                condition = PLUGIN_ERROR;
+                break;
+            }
             continue;
         }
         if (condition == IV_RELOAD)
@@ -1496,9 +1547,9 @@ int image_viewer(const char *file)
              * another and show the same picture again. The file list lived
              * in the old one. */
             iv_usb_dropped = false;
-            if (!iv_take_buffer(false))
+            if (!iv_take_buffer(true))
             {
-                splash(HZ * 2, "Out of memory");
+                splash(HZ * 2, ID2P(LANG_OUT_OF_MEMORY));
                 condition = PLUGIN_ERROR;
                 break;
             }

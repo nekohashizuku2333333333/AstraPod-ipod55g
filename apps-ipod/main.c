@@ -22,6 +22,7 @@
 #include "file_internal.h"
 #include "lcd.h"
 #include "rtc.h"
+#include "system/time_zone.h"
 #include "general.h"
 #include "debug.h"
 #include "led.h"
@@ -40,6 +41,7 @@
 #endif
 #include "wifi.h"
 #include "powermgmt.h"
+#include "system/battery_calibration.h"
 #include "adc.h"
 #include "i2c.h"
 #ifndef DEBUG
@@ -51,6 +53,7 @@
 #include "audio/play_status.h"
 #include "screens/system/debug_menu.h"
 #include "screens/system/about.h"
+#include "screens/fruit_menu.h"
 #include "font.h"
 #ifdef HAVE_PODBOX_FONT
 #include "font_pbf.h"
@@ -77,7 +80,9 @@
 #include "hang_catch.h"
 #include "system/output_pause.h"
 #include "files/file_index.h"
+#include "metadata/video_art.h"
 #include "system/bg_task.h"
+#include "database/genius_mixes.h"
 #include "screens/browse/browser_db.h"
 #include "lang.h"
 #include "string.h"
@@ -91,10 +96,17 @@
 #include "screens/covers/panel_perf.h"
 #include "screens/covers/panel_cache.h"
 #include "ui/native_theme_runtime.h"
+#include "ui/motion_schedule.h"
 #include "ui/perf.h"
 #include "ui/scene.h"
 #include "ui/native_wps.h"
 #include "ui/statusbar.h"
+#include "ui/stock_art.h"
+#include "ui/theme_art.h"
+#include "widgets/list_render.h"
+#ifdef ASTRAPOD_ROCK_COMPAT
+#include "plugins/app_tray.h"
+#endif
 #include "bootchart.h"
 #include "logdiskf.h"
 #include "bootdata.h"
@@ -189,6 +201,9 @@ int main(void)
     paint_startup_background();
     list_init();
     browser_init();
+#ifdef ASTRAPOD_ROCK_COMPAT
+    app_tray_init();
+#endif
     /* Keep the order of this 3
      * Must be done before any code uses the multi-screen API */
     /* All threads should be created and public queues registered by now */
@@ -199,7 +214,7 @@ int main(void)
     {
         int mapct = core_load_key_remap(CORE_KEYREMAP_FILE);
         if (mapct <= 0)
-            splashf(HZ, "key remap failed: %d,  %s", mapct, CORE_KEYREMAP_FILE);
+            splashf(HZ, str(LANG_KEY_REMAP_LOAD_FAILED), mapct, CORE_KEYREMAP_FILE);
     }
 #endif
 
@@ -346,6 +361,7 @@ static const unsigned char boot_weight[BOOT_STAGE_COUNT] =
 enum { BOOT_KEEP_CAPTION = -1 };
 static int boot_caption = BOOT_KEEP_CAPTION;
 static int boot_caption_font = FONT_SYSFIXED;
+static bool boot_theme_ready;
 
 /* The bundled caption font covers the Han glyphs in the boot messages. */
 static bool boot_font_covers(int id, const char *text) INIT_ATTR;
@@ -421,20 +437,23 @@ static void boot_viewport(struct viewport *vp)
 static void boot_paint(int step, int total) INIT_ATTR;
 static void boot_paint(int step, int total)
 {
+    bool stock_boot = boot_theme_ready && fruit_menu_active();
     const struct boot_palette *pal = boot_palette();
     struct screen *screen = &screens[SCREEN_MAIN];
     struct viewport vp;
     struct viewport *last_vp;
 
-    lcd_set_background(pal->bg);
-    lcd_set_foreground(pal->fg);
+    lcd_set_background(stock_boot ? LCD_BLACK : pal->bg);
+    lcd_set_foreground(stock_boot ? LCD_WHITE : pal->fg);
     lcd_clear_display();
 
     boot_viewport(&vp);
+    if (stock_boot)
+        vp.fg_pattern = LCD_WHITE;
     last_vp = screen->set_viewport(&vp);
     about_draw_boot_logo(screen, &vp, BOOT_BAR_Y - 12);
 
-    if (boot_caption != BOOT_KEEP_CAPTION)
+    if (!stock_boot && boot_caption != BOOT_KEEP_CAPTION)
     {
         const char *text = str(boot_caption);
         if (!boot_font_covers(FONT_SYSFIXED, text))
@@ -450,9 +469,13 @@ static void boot_paint(int step, int total)
         screen->putsxy((vp.width - tw) / 2, BOOT_CAPTION_Y, text);
     }
 
-    vp.fg_pattern = pal->accent;
-    progress_bar_draw(screen, BOOT_BAR_X, BOOT_BAR_Y, BOOT_BAR_W, BOOT_BAR_H,
-                      step, total, global_settings.progress_bar_radius);
+    if (!stock_boot || tagcache_get_max_commit_step() > 0)
+    {
+        vp.fg_pattern = stock_boot ? LCD_RGBPACK(200, 200, 200) : pal->accent;
+        progress_bar_draw(screen, BOOT_BAR_X, BOOT_BAR_Y, BOOT_BAR_W,
+                          BOOT_BAR_H, step, total,
+                          global_settings.progress_bar_radius);
+    }
 
     screen->set_viewport(last_vp);
     lcd_update();
@@ -468,12 +491,16 @@ static void boot_paint(int step, int total)
 static void boot_paint_bar(int step, int total) INIT_ATTR;
 static void boot_paint_bar(int step, int total)
 {
+    bool stock_boot = boot_theme_ready && fruit_menu_active();
+    if (stock_boot && tagcache_get_max_commit_step() <= 0)
+        return;
     struct screen *screen = &screens[SCREEN_MAIN];
     struct viewport vp;
     struct viewport *last_vp;
 
     boot_viewport(&vp);
-    vp.fg_pattern = boot_palette()->accent;
+    vp.fg_pattern = stock_boot ? LCD_RGBPACK(200, 200, 200) :
+                                 boot_palette()->accent;
     last_vp = screen->set_viewport(&vp);
 
     progress_bar_draw(screen, BOOT_BAR_X, BOOT_BAR_Y, BOOT_BAR_W, BOOT_BAR_H,
@@ -600,7 +627,9 @@ static void init_tagcache(void)
 
     tagcache_init();
     file_index_init();
+    video_art_init();
     art_cache_init();
+    genius_mixes_init();
     book_resume_idle_init();
     bg_task_start();
 
@@ -651,18 +680,20 @@ static void main_stack_guard(void)
 /* Recovery deliberately skips UI caches, codecs, themes and settings. */
 static void sm1_boot_recovery(void)
 {
+    lang_init(core_language_builtin, language_strings,
+              LANG_LAST_INDEX_IN_ARRAY);
     lcd_setfont(FONT_SYSFIXED);
     backlight_init();
     lcd_clear_display();
     if (crumbs_recovery_hold()) {
-        lcd_puts(0, 0, "Recovery stopped");
-        lcd_puts(0, 2, "Reset: Menu + Center");
-        lcd_puts(0, 3, "Then Center + Play");
+        lcd_puts(0, 0, str(LANG_BOOT_RECOVERY_STOPPED));
+        lcd_puts(0, 2, str(LANG_BOOT_RECOVERY_RESET_KEYS));
+        lcd_puts(0, 3, str(LANG_BOOT_RECOVERY_DISK_KEYS));
         lcd_update();
         for (;;) sleep(HZ);
     }
-    lcd_puts(0, 0, "Crash recovery: Disk Mode");
-    lcd_puts(0, 2, "Connect USB to repair");
+    lcd_puts(0, 0, str(LANG_BOOT_RECOVERY_DISK_MODE));
+    lcd_puts(0, 2, str(LANG_BOOT_RECOVERY_CONNECT_USB));
     lcd_update();
     adc_init();
     usb_init();
@@ -670,9 +701,9 @@ static void sm1_boot_recovery(void)
     powermgmt_init();
     int rc = storage_init();
     if (rc) {
-        lcd_putsf(0, 3, "Storage error: %d", rc);
-        lcd_puts(0, 4, "Reset: Menu + Center");
-        lcd_puts(0, 5, "Then Center + Play");
+        lcd_putsf(0, 3, str(LANG_BOOT_RECOVERY_STORAGE_ERROR), rc);
+        lcd_puts(0, 4, str(LANG_BOOT_RECOVERY_RESET_KEYS));
+        lcd_puts(0, 5, str(LANG_BOOT_RECOVERY_DISK_KEYS));
         lcd_update();
         for (;;) sleep(HZ);
     }
@@ -691,7 +722,7 @@ static void sm1_boot_recovery(void)
             connected = false;
             finished = true;
             if (!usb_storage_is_ejected()) {
-                lcd_puts(0, 3, "Press Center to restart");
+                lcd_puts(0, 3, str(LANG_BOOT_RECOVERY_RESTART_KEY));
                 lcd_update();
             }
         }
@@ -823,8 +854,8 @@ static void init(void)
     if(rc)
     {
         lcd_clear_display();
-        lcd_putsf(0, 1, "ATA error: %d", rc);
-        lcd_puts(0, 3, "Press button to debug");
+        lcd_putsf(0, 1, str(LANG_BOOT_ATA_ERROR), rc);
+        lcd_puts(0, 3, str(LANG_BOOT_DEBUG_BUTTON));
         lcd_update();
         while(!(button_get(true) & BUTTON_REL)); /* DO NOT CHANGE TO ACTION SYSTEM */
         dbg_ports();
@@ -843,9 +874,9 @@ static void init(void)
         {
             int line=0;
             lcd_clear_display();
-            lcd_putsf(0, line++, "No partition found (%d).", rc);
-            lcd_puts(0, line++, "Insert USB cable");
-            lcd_puts(0, line++, "and fix it.");
+            lcd_putsf(0, line++, str(LANG_BOOT_NO_PARTITION), rc);
+            lcd_puts(0, line++, str(LANG_BOOT_CONNECT_USB));
+            lcd_puts(0, line++, str(LANG_BOOT_FIX_PARTITION));
             lcd_puts(0, line++, rbversion);
 
             struct storage_info sinfo;
@@ -877,7 +908,7 @@ static void init(void)
 #else
             rc = disk_mount_all();
             if (rc <= 0) {
-                lcd_putsf(0, 4, "Error mounting: %08x", rc);
+                lcd_putsf(0, 4, str(LANG_BOOT_MOUNT_ERROR), rc);
                 lcd_update();
                 sleep(HZ*5);
                 system_reboot();
@@ -895,13 +926,22 @@ static void init(void)
 
     boot_progress(BOOT_SETTINGS, 0, 0, BOOT_KEEP_CAPTION);
     ui_perf_init();
+    ui_motion_schedule_init();
+#ifdef PODBOX_MOTION_PROBE
+    extern void sim_motion_probe(void);
+    sim_motion_probe();
+#endif
     panel_perf_init();
     CHART(">settings_load");
     settings_load();
     CHART("<settings_load");
+    time_zone_init();
 
     CHART(">init_battery_tables");
     init_battery_tables();
+#if defined(IPOD_6G) && !defined(SIMULATOR)
+    battery_calibration_init();
+#endif
     CHART("<init_battery_tables");
     logfile_init();
     init_library_files();
@@ -914,6 +954,7 @@ static void init(void)
     boot_progress(BOOT_THEME, 0, 0, BOOT_KEEP_CAPTION);
     CHART(">settings_apply(true)");
     settings_apply(true);
+    boot_theme_ready = true;
     album_palette_init();
     album_blur_init();
     panel_cache_watch_playback();
@@ -932,6 +973,14 @@ static void init(void)
     CHART(">init_tagcache");
     init_tagcache();
     CHART("<init_tagcache");
+
+    /* Warm UI resources while startup already has the disk active. */
+    ui_scene_warm_workspace();
+    list_render_warm();
+    struct ui_theme theme;
+    ui_theme_snapshot(&theme);
+    if (ui_theme_art(&theme))
+        stock_art_ready();
 
     playlist_init();
     browser_mem_init();

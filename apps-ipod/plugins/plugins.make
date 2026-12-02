@@ -183,6 +183,12 @@ $(ROCK_OUT)/staged/remote_control.c: $(ROCK_SRC)/remote_control.c $(APPSDIR)/plu
 	$(SILENT)mkdir -p $(@D)
 	$(SILENT)python3 $(word 2,$^) $< $@
 
+$(ROCK_OUT)/staged/2048.c: $(ROCK_SRC)/2048.c $(ROCK_TOOLS)/stage-usb.py \
+    $(APPSDIR)/plugins/stage-2048.py $(APPSDIR)/plugins/2048-board.inc
+	$(SILENT)mkdir -p $(@D)
+	$(SILENT)python3 $(ROCK_TOOLS)/stage-usb.py $< $@.usb
+	$(SILENT)python3 $(word 3,$^) $@.usb $(word 4,$^) $@
+
 ROCK_STAGED := 2048 amaze brickmania chopper dice fireworks flipit jackpot metronome \
     minesweeper oscilloscope periodic_table pitch_detector playing_time pong rb_info robotfindskitten snake snake2 star stopwatch \
     lib/highscore keybox remote_control search stats vu_meter wavview $(ROCK_UTILITIES) $(ROCK_GAME_ADAPTERS)
@@ -197,6 +203,10 @@ $(ROCK_OBJECTS)/%.o: $(ROCK_SRC)/%.c $(ROCK_FINGERPRINT)
 	$(call PRINTS,CC $(@F))$(CC) $(ROCK_FLAGS) -MMD -MP -c $< -o $@
 
 $(ROCK_OBJECTS)/podlink_echo.o: $(APPSDIR)/plugins/examples/podlink_echo.c $(ROCK_FINGERPRINT)
+	$(SILENT)mkdir -p $(@D)
+	$(call PRINTS,CC $(@F))$(CC) $(ROCK_FLAGS) -MMD -MP -c $< -o $@
+
+$(ROCK_OBJECTS)/app_tray_demo.o: $(APPSDIR)/plugins/examples/app_tray_demo.c $(ROCK_FINGERPRINT)
 	$(SILENT)mkdir -p $(@D)
 	$(call PRINTS,CC $(@F))$(CC) $(ROCK_FLAGS) -MMD -MP -c $< -o $@
 

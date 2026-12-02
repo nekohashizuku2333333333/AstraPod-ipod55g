@@ -33,6 +33,7 @@
 #include "lang.h"
 #include "strnatcmp.h"
 #include "widgets/list.h"
+#include "ui/scene.h"
 #include "widgets/splash.h"
 #include "input/action.h"
 #include "system/activity.h"
@@ -422,6 +423,7 @@ static int run_track_list(const char *title)
 
         pending_row = -1;
         simplelist_info_init(&info, (char *)title, track_ct, NULL);
+        info.fruit_nav = true;
         info.get_name = track_get_name;
         info.get_kind = track_get_kind;
         info.action_callback = context_action_cb;
@@ -503,6 +505,7 @@ int featured_artists_show(void)
     {
         pending_row = -1;
         simplelist_info_init(&info, str(LANG_FEATURED_ARTISTS), order_ct, NULL);
+        info.fruit_nav = true;
         info.get_name = guest_get_name;
         info.get_kind = guest_get_kind;
         info.action_callback = context_action_cb;
@@ -533,7 +536,11 @@ int featured_artists_show(void)
         /* Come back to the guest that was chosen, not to the top. */
         selection = info.selection;
 
+        struct ui_scene scene = {0};
+        ui_scene_open_page(&scene, "featured-tracks-push");
         ret = show_tracks(order[selection]);
+        ui_scene_close_modal(&scene, ret == GO_TO_PREVIOUS,
+                             "featured-tracks-pop");
         if (ret != GO_TO_PREVIOUS)
             break;
     }

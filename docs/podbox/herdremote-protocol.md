@@ -26,8 +26,9 @@ carries it back.
 ## Session
 
 1. The player opens a PodLink session and sends `hr`.
-2. The computer sends `HR` and then everything the screen lacks: `W` and
-   `S`, every current `Q`, and `T`.
+2. The computer sends `HR` and `M`. In T3 mode, it waits for `tc<TAB>1`
+   before sending the Agents snapshot. The snapshot contains `W`, `S`,
+   every current `Q`, and `T`.
 3. From then on the computer sends only changes, plus `T` every 2 seconds.
 4. When the player sends `hr` again (it reopened the screen), the computer
    forgets what it sent and starts again at step 2.
@@ -45,6 +46,18 @@ HR <version> <program>
 
 `version` is `1`. A player that does not know the version ignores
 everything else.
+
+### `M` — Agents mode
+
+```text
+M<TAB>herdr
+M<TAB>t3
+```
+
+The computer sends its configured `AGENT_CONTROL` mode at link open, in
+response to each `hr`, and on a live mode change. A mode change clears
+the player's previous workspace, tab, detail and question data. The
+player uses this record for the page mode, including an empty snapshot.
 
 ### `W` — workspaces
 
@@ -187,7 +200,8 @@ T <age> <herdr_ok>
 ```
 
 `age` is how many seconds old the computer's picture of herdr is. `herdr_ok`
-is `0` while herdr cannot be reached.
+is `0` while herdr cannot be reached. See [T3 pocket remote capability](#t3-pocket-remote-capability)
+for the four-field tick.
 
 ### Navigation v2 — PROTOCOL READY
 
@@ -490,6 +504,11 @@ at most 7 bytes; targets are nonempty and at most 17 bytes (the `w:` prefix
 plus a 15-byte workspace id). Control characters are rejected.
 
 ### Keyboard taps from Usage
+
+Usage shows all four providers and the total on one screen. LEFT from
+Agents pans to Usage. RIGHT or MENU from Usage pans back to Agents.
+A short native PLAY toggles playback and a hold opens desktop voice.
+Usage keeps the same desktop keyboard controls in T3 and herdr modes.
 
 In Usage, LEFT press/repeat sends `k <req> bs`, wheel counter-clockwise
 sends `k <req> left`, clockwise sends `k <req> right`, and SELECT sends
@@ -870,34 +889,51 @@ HerdRemote sends a standalone PodLink TEXT payload:
 TS\t1\t2026-11-13T19:02:03\t-18000
 ```
 
-The separators are literal TABs, with no terminal newline. Fields are `TS`,
-record version `1`, the host's local civil date/time (`YYYY-MM-DDTHH:MM:SS`),
-and signed UTC offset in seconds east of UTC. The offset is metadata; do not
-apply it to the civil fields again. The player's RTC stores local time.
-UTC offsets from -50400 to +50400 are accepted. Dates are restricted to
-2000..2037, including real calendar/leap-day checks, so the existing signed
-32-bit log/scrobble timestamps remain representable. Seconds are 0..59.
-Unknown versions and malformed records are ignored. Older firmware ignores
-`TS`; an older daemon sends none. No PodLink or HerdRemote version bump is
-required for this optional extension.
+The separators are literal TABs, with no terminal newline. The four
+legacy fields are `TS`, record version `1`, host local civil date/time
+(`YYYY-MM-DDTHH:MM:SS`), and signed seconds east of UTC. The player
+derives UTC by subtracting the offset. Legacy players use the civil
+fields directly.
+
+The host probes with standalone `tz\t?` after OPEN. A player that replies
+with the standalone capability `tz\t1` accepts three extra fields on the
+same `TS` record:
+
+```text
+TS\t1\t2026-11-13T19:02:03\t-18000\t2026-11-14T00:02:03Z\tAmerica/New_York\tEST5EDT,M3.2.0,M11.1.0
+```
+
+The new fields are the matching UTC date/time with a `Z` suffix, the
+host's IANA name (up to 63 ASCII bytes), and the TZif POSIX rule (up to
+95 ASCII bytes). Use `-` for an unavailable rule and `Local` when the
+host exposes no IANA name. The signed offset is always present. Send
+the four-field form until the player advertises support on this
+connection. No PodLink or HerdRemote version changes. Valid offsets
+are -50400 through +50400 seconds. Civil and UTC dates must both fall
+in 2000–2037. The player ignores unknown versions and malformed records.
 
 The resident host session sends on open, every 600 monotonic seconds, when
 wall time minus monotonic time differs by more than 2 seconds from the last
-send, or when the host UTC offset changes. This covers NTP steps, timezone/DST
+send, or when the host UTC offset or negotiated zone changes. This covers NTP steps, timezone/DST
 changes and suspend on systems whose monotonic clock excludes suspend.
 On systems where monotonic includes suspend, the periodic deadline covers
 long suspends. Gradual slew accumulates against the last sent sample.
 No new process, service or privilege is needed.
 
 The resident player worker intercepts `TS` independently of the foreground
-Agents client. It keeps the newest record in a 64-byte mailbox and posts one
+Agents client. It keeps the newest record in a 224-byte mailbox and posts one
 redraw wakeup while that mailbox is pending. Disconnect/session invalidation
 clears it. The worker never accesses RTC. The UI consumes it after input
 waits (including raw UI readers), rejects records older than 5 seconds, and
-adds whole elapsed seconds to fresh records. The UI compares a fresh RTC read, bypassing the display clock cache.
+adds whole elapsed seconds to fresh records. The UI compares UTC instants.
 Only drift strictly greater than 2 seconds causes an RTC write; an invalid current RTC is corrected.
 **Settings > Time & Date > Sync time from computer** defaults to On. Off
 consumes and ignores incoming records; it does not disconnect PodLink.
+**Follow computer time zone** defaults to On. When Off, the player updates
+UTC and keeps the selected city. When On, a legacy record with a different
+offset uses that fixed offset until the next sync or city selection. An
+extended record uses the player's IANA zone if it agrees with the host
+offset. Otherwise it uses a matching POSIX rule or the fixed offset.
 
 With Debug > Stream remote log over PodLink enabled, `LOG TIME` lines in
 `~/.local/state/podbox/remote-live.log` report `applied`, `ignored-off`,
@@ -906,10 +942,10 @@ With Debug > Stream remote log over PodLink enabled, `LOG TIME` lines in
 record. Ticks, remote gesture timing and sleep deadlines do not change.
 With a valid previous date, debug-log expiry retains its remaining duration
 across an applied step. An invalid previous RTC starts a fresh expiry interval.
-Existing historical log/play timestamps are not rewritten. New play/log
-entries use the corrected local time; database last-played ordering uses
-its existing serial numbers. A backward civil-time correction can therefore
-produce a lower wall timestamp, without changing elapsed playback duration.
+New play and scrobble entries use UTC. Historical timestamps keep their
+original fields. The database retains its last-played serial ordering.
+A manual or network correction changes the instant; a time zone change
+changes the local display without moving the UTC clock.
 
 Use a HerdRemote release that sends `TS` to enable clock sync.
 
@@ -1098,39 +1134,29 @@ metadata or backend error bodies.
 
 ## Player controls for T3 and actions
 
-With `AGENT_CONTROL=t3`, **System > Agents** lists only T3 projects. The wheel selects a project without changing desktop focus.
-
-| View | Wheel | SELECT | LEFT / RIGHT | MENU |
-|---|---|---|---|---|
-| T3 project | Select a thread and request focus | Request focus and open thread detail | Switch between **Active** and **All**, without wrapping | Spaces |
-| T3 detail | Scroll thread text | Open **Actions** | — | Project |
-| herdr detail | Existing desktop arrow keys | Existing Enter key | Backspace / Open **Actions** | Space |
-| Actions | Select an action | Run it or open confirmation | — | Detail |
-| Interrupt confirmation | — | Confirm | — | Cancel and return to **Actions** |
-
-Hold Play in T3 detail to dictate to the selected thread. The player shows
-the computer's result in the message band. Running an action returns to
-detail and shows the result in the same band.
-If the computer does not return an action list, detail stays open.
-
-For a T3 question with a custom text option, use the click-wheel keyboard.
-On the review screen, RIGHT reopens the keyboard, SELECT sends the text,
-and MENU cancels editing.
+With `AGENT_CONTROL=t3`, **System > Agents** lists only T3 records: the
+threads of every project, or the projects of a daemon without the
+[thread list](#t3-thread-list). See the
+[T3 pocket remote design](design/t3-remote/t3-remote-design.md#5-complete-button-maps-per-theme-profile)
+for the button maps. The pocket remote sends choice answers, preset replies,
+and voice controls. Custom text options remain available to computer clients.
 
 ## T3 spaces and agent actions
 
-After `hr<TAB>1`, send `tc<TAB>1` to receive T3 projects, threads and
-questions. Send `qx<TAB>1` for the FU21 option records. All records below
-use tabs between fields and newlines between records.
+After `hr<TAB>1`, send `tc<TAB>1` for baseline T3 projects, threads and
+questions. Send `qx<TAB>1` for the FU21 option records. See
+[T3 pocket remote capability](#t3-pocket-remote-capability) for `tc<TAB>2`.
+All records below use tabs between fields and newlines between records.
 
 In `herdr` mode (the default), `W` and `Q` contain only herdr records.
 In `t3` mode, a capable player receives only T3 records. A nonempty T3
 `W` starts with the two-field section record `#<TAB>T3` immediately
 before the first project. The count includes up to 32 projects and
 excludes the section record. `S` covers the same project IDs. A client
-without `tc` receives an empty Agents picture in `t3` mode.
-A live settings reload withdraws the previous source's questions with `X`
-and publishes the selected source without reopening PodLink.
+without `tc` receives no Agents snapshot in `t3` mode. After one second
+the daemon logs that T3 needs newer firmware. A late `tc` still starts
+the snapshot. A live settings reload announces `M` and publishes the
+selected source without reopening PodLink.
 
 Project IDs are `t3p<n>` and thread IDs are `t3t<n>`. Both are stable for
 the daemon's lifetime. Send `sub <project> active` or `sub <project> all`.
@@ -1141,10 +1167,12 @@ rows. The name is the thread title, the title field is the model and
 branch, and the last field is the first line of the latest assistant
 message. `det <thread>` uses the existing typed `D` record, with the
 thread's title, status and model, latest assistant text, up to three
-recent messages and the oldest pending request. `vd <req> <thread>`
-returns `R <req> err Voice cannot reach T3`.
+recent messages and the oldest pending request. Baseline daemons reply to
+`vd <req> <thread>` with `R <req> err Voice cannot reach T3`.
 
-Send `fp <req> <thread>` to request T3 thread focus. The daemon also
+Send `fp <req> <thread>` to request T3 thread focus. The player sends it
+once, when SELECT opens a thread's detail, never as the wheel moves over
+a thread list. The daemon also
 accepts `fw <req> <thread>`. With `T3_FOLLOW_IPOD=on` (the default),
 the daemon opens a local T3 app link and the desktop app switches its
 thread view. The window may stay behind another window. With follow off,
@@ -1165,8 +1193,8 @@ For a multi-select Q, positive numbers toggle options and zero submits.
 When a request has several questions, each answer advances to a new Q
 ID until the daemon has the complete response.
 
-An FU21 custom row on T3 returns `Input ready` after the client chooses
-it. Collect and review the answer locally. Send
+An FU21 custom row on T3 returns `Input ready` after a legacy client chooses
+it. Send
 `qi <req> <qid> enter <text>` to submit a single text field of 1–1024 UTF-8
 bytes with no controls. Send `qi <req> <qid> esc` to cancel local editing
 and leave the request pending.
@@ -1188,3 +1216,87 @@ A quick reply can be up to 60 bytes even if its label is truncated.
 herdr sheets show up to eight quick replies. T3 sheets show up to seven
 after their five thread actions. A T3 quick reply returns `Queued` when
 there was an active turn at dispatch time.
+
+### T3 pocket remote capability
+
+The wire version is still `1`. The player advertises `tc<TAB>1` and then
+`tc<TAB>2` after `hr<TAB>1`. A daemon that supports `tc<TAB>2` upgrades
+the session capability. Older daemons continue to serve baseline T3
+records.
+
+For `tc<TAB>2`, the daemon appends T3 reachability to every tick:
+
+```text
+T <age> <herdr_ok> <t3_ok>
+```
+
+Both flags are `0` or `1`. `t3_ok` reports whether the daemon has a live
+T3 connection. A legacy three-field tick leaves T3 reachability unknown.
+The seven-field tab `T` retains its shape. Under `tc<TAB>2`, `S`, tab
+`T` and `A` can carry `f` for failed. The state priority is
+`b > f > w > d > i > u > -`.
+
+While Agents is in the background, send one `E` per newly failed or
+completed thread:
+
+```text
+E <fail|done> <project> <thread> <project_label> <thread_title> <summary>
+```
+
+The project and thread must be `t3p<n>` and `t3t<n>`, up to 15 bytes each.
+The three display fields have UTF-8 budgets of 40, 60 and 90 bytes.
+
+Use the existing `vd <req> <target>`, `vu <req>` and `vc <req>` for T3
+voice. A T3 target is a thread ID, `w:<project>`, or `-` for the current
+computer target. Return the existing `R` for each request.
+
+For a T3 `K`, publish `interrupt` with `confirm=1` when a turn is active
+and the configured preset replies with IDs `reply1` through `reply7`.
+The player uses `fp` for **Open on computer**. For approval shortcuts,
+send the Allow and Deny option numbers in the `yes` and `no` fields of
+`Q`. With the baseline approval labels, the player also recognizes
+`Approve` / `Allow once` / `Allow` and `Decline` / `Deny`.
+
+### T3 thread list
+
+The wire version is still `1`. After `M`, in reply to every `hr`, a
+daemon that serves the thread list sends:
+
+```text
+TL<TAB>1
+```
+
+The player then shows T3 threads, not projects, on its first page, and
+subscribes with:
+
+```text
+sub<TAB>t3<TAB>active
+sub<TAB>t3<TAB>all
+```
+
+The daemon replies with the usual `A`, whose workspace field is `t3`, and
+sends no tab `T`. The rows span every project that is not archived, at
+most 16. Both views list only main threads. A thread with a parent thread
+ID or a subagent relationship is omitted. The views use this order:
+
+- `active`: threads that wait for an answer, oldest request first; then
+  running threads; then the other unsettled threads that are not
+  snoozed. Each group is most recent first.
+- `all`: every main thread, most recent first, settled, snoozed and archived
+  included.
+
+In these rows the `title` field is the project's name. The other fields
+keep the meanings above. `W`, `S`, `Q`, `X` and `E` are unchanged and
+still name projects.
+
+A player that does not know `TL` ignores it and lists projects. The T3
+thread rows within each project also list only main threads. A daemon
+that does not send `TL` leaves the player on the project list. The
+player forgets `TL` at each `HR` and keeps it across `M`. A `sub t3`
+from a player without the T3 capability is ignored.
+
+### Rufin cover store
+
+The resident artwork consumer negotiates
+[`artbulk1`](cider-remote-protocol.md#rufin-idle-bulk-fill-artbulk1) independently
+of the Agents screen's capabilities.

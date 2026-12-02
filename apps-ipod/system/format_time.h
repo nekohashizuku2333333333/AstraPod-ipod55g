@@ -13,8 +13,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* units used with format_time_auto, and by widgets/option_select.c */
+/* Stable unit names for the Settings protocol. */
 extern const unsigned char * const unit_strings_core[];
+const char *ui_unit_string(int unit);
 
 /* format_time_auto */
 enum e_fmt_time_auto_idx
@@ -66,6 +67,10 @@ const char *format_time_auto(char *buffer, int buf_len, long value,
  * t        - time to format, in milliseconds.
  */
 void format_time(char* buf, int buf_size, long t);
+
+/* Localized date pattern: Y year, M month name, N month number, D day. */
+void format_date_text(char *buf, size_t size, const char *pattern,
+                      const char *month_name, int month, int day, int year);
 
 const char* format_sleeptimer(char* buffer, size_t buffer_size,
                               int value, const char* unit);

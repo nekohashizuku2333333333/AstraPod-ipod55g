@@ -27,11 +27,13 @@
 #include "system.h"
 #include "cpu.h"
 #include "lcd.h"
+#include "hw_h264.h"
 #ifdef IPOD_6G
 #include "pmu-target.h"
 #ifndef BOOTLOADER
 #include "lcd-te-s5l8702.h"
 #include "lcd-experiment-s5l8702.h"
+#include "lcd-hwscroll.h"
 #define HAVE_LCD_TE_QUEUE
 #endif
 #endif
@@ -130,6 +132,9 @@ int lcd_type; /* also needed in debug-s5l8702.c */
 static struct mutex lcd_mutex;
 static uint16_t lcd_dblbuf[LCD_HEIGHT][LCD_WIDTH] CACHEALIGN_ATTR;
 static bool lcd_ispowered;
+#ifdef HAVE_LCD_TE_QUEUE
+static bool lcd_recording_idle;
+#endif
 
 /* TODO: there is no info about these specific drivers,
    some useful info on similar HW such as ILI9320, ILI9326, ILI9340 and */
@@ -165,6 +170,7 @@ static struct dmac_lli volatile \
 static uint16_t lcd_second_stage[LCD_HEIGHT * LCD_WIDTH] CACHEALIGN_ATTR;
 static struct semaphore lcd_progress;
 static uint32_t lcd_dma_start_usec;
+static volatile uint32_t lcd_dma_complete_usec;
 static bool next_stage, lcd_async = true;
 static struct {
     uint16_t *pixels;
@@ -173,7 +179,9 @@ static struct {
 
 static void lcd_dma_done(void *data)
 {
-    uint32_t elapsed = USEC_TIMER - lcd_dma_start_usec;
+    uint32_t now = USEC_TIMER;
+    lcd_dma_complete_usec = now;
+    uint32_t elapsed = now - lcd_dma_start_usec;
     unsigned int size = (uintptr_t)data;
     if (size)
     {
@@ -394,6 +402,10 @@ static void displaylcd_setup(int x, int y, int width, int height)
     int xe = (x + width) - 1;           /* max horiz */
     int ye = (y + height) - 1;          /* max vert */
 
+#ifdef HAVE_LCD_TE_QUEUE
+    if (lcd_hwscroll_offset())
+        lcd_hwscroll_reset();
+#endif
     s5l_lcd_set_command_mode();
 
 #ifdef S5L_LCD_WITH_CMDSET16
@@ -449,13 +461,13 @@ static bool lcd_bus_idle(void)
 }
 
 /* Type 1 uses DCS commands. Never spin indefinitely in the timer IRQ. */
-static bool displaylcd_try_setup(int offset, int rows, uint32_t until)
+static bool displaylcd_try_setup(int x, int y, int width, int rows,
+                                 uint32_t until)
 {
     if (!lcd_bus_idle())
         return false;
 
-    int x = pending_rect.x, y = pending_rect.y + offset;
-    int xe = x + pending_rect.width - 1;
+    int xe = x + width - 1;
     int ye = y + rows - 1;
     const uint8_t seq[] = {
         R_COLUMN_ADDR_SET, x >> 8, x, xe >> 8, xe,
@@ -483,14 +495,17 @@ static bool displaylcd_try_setup(int offset, int rows, uint32_t until)
     return true;
 }
 
-bool lcd_te_start_dma(int offset, int rows, bool timed,
-                      uint32_t deadline, uint32_t *started)
+int lcd_te_start_dma(int offset, int rows, bool timed,
+                     uint32_t deadline, uint32_t *started)
 {
     uint32_t until = USEC_TIMER + 100;
     if (timed && TIME_BEFORE(deadline, until))
         until = deadline;
-    if (!displaylcd_try_setup(offset, rows, until))
-        return false;
+    int y = pending_rect.y + offset;
+    rows = lcd_hwscroll_run(y, rows);
+    if (!displaylcd_try_setup(pending_rect.x, lcd_hwscroll_map(y),
+                              pending_rect.width, rows, until))
+        return 0;
 
     int width = pending_rect.width;
     uint16_t *src = pending_rect.pixels + offset * width;
@@ -501,11 +516,29 @@ bool lcd_te_start_dma(int offset, int rows, bool timed,
     {
         if (!dmac_ch_queue_until(&lcd_dma_ch, src, dst,
                                  bytes, data, deadline))
-            return false;
+            return 0;
     }
     else
         dmac_ch_queue(&lcd_dma_ch, src, dst, bytes, data);
     *started = lcd_dma_start_usec;
+    semaphore_release(&lcd_progress);
+    return rows;
+}
+
+bool lcd_hwscroll_start_dma(const uint16_t *pixels, int x, int y,
+                            int width, int rows)
+{
+    uint32_t until = USEC_TIMER + 100;
+    while (!lcd_bus_idle())
+        if (!TIME_BEFORE(USEC_TIMER, until))
+            return false;
+    if (!displaylcd_try_setup(x, y, width, rows, until))
+        return false;
+
+    void *data = (void *)(uintptr_t)((unsigned int)rows << 16 | width);
+    dmac_ch_queue(&lcd_dma_ch, (void *)pixels,
+                  (void *)S5L8702_DADDR_PERI_LCD_WR,
+                  width * rows * sizeof(uint16_t), data);
     semaphore_release(&lcd_progress);
     return true;
 }
@@ -622,6 +655,52 @@ void lcd_te_release_bus(void)
     mutex_unlock(&lcd_mutex);
 }
 
+bool lcd_hwscroll_send(uint8_t cmd, const uint8_t *data, unsigned int size)
+{
+    return lcd_hwscroll_send_until(cmd, data, size, USEC_TIMER + 5000);
+}
+
+bool lcd_hwscroll_send_until(uint8_t cmd, const uint8_t *data,
+                             unsigned int size, uint32_t deadline)
+{
+    while (!lcd_bus_idle())
+        if (!TIME_BEFORE(USEC_TIMER, deadline))
+            return false;
+
+    udelay(1);
+    LCD_CON = lcd_cmd_mode;
+    LCD_WCMD = cmd;
+    while (size--)
+    {
+        while (LCD_STATUS & 0x10)
+            if (!TIME_BEFORE(USEC_TIMER, deadline))
+                return false;
+        LCD_WDATA = *data++;
+    }
+
+    while (!lcd_bus_idle())
+        if (!TIME_BEFORE(USEC_TIMER, deadline))
+            return false;
+    return true;
+}
+
+/* LCD type 1's idle mode leaves GRAM visible at a lower scan rate.
+ * Normal scan couples a tone near 8.7 kHz into the jack microphone. */
+void lcd_set_recording_idle(bool idle)
+{
+    if (!lcd_te_supported())
+        return;
+
+    mutex_lock(&lcd_mutex);
+    if (idle != lcd_recording_idle)
+    {
+        displaylcd_wait_dma();
+        if (!lcd_ispowered || lcd_hwscroll_send(idle ? 0x39 : 0x38, NULL, 0))
+            lcd_recording_idle = idle;
+    }
+    mutex_unlock(&lcd_mutex);
+}
+
 bool lcd_stock_set(unsigned int mask, struct lcd_stock_readback *readback)
 {
     if (mask > LCD_STOCK_ALL || !lcd_te_acquire_bus())
@@ -631,6 +710,37 @@ bool lcd_stock_set(unsigned int mask, struct lcd_stock_readback *readback)
         lcd_stock_reconfigure(mask, readback, &lcd_cmd_mode, &lcd_frame_mode);
     lcd_te_release_bus();
     return idle;
+}
+
+uint16_t *lcd_hwscroll_stage(void)
+{
+    if (!lcd_te_supported() || !is_thread_context() || !irq_enabled() ||
+        lcd_updates_held())
+        return NULL;
+
+    mutex_lock(&lcd_mutex);
+    if (lcd_ispowered)
+        return displaylcd_stage();
+    mutex_unlock(&lcd_mutex);
+    return NULL;
+}
+
+void lcd_hwscroll_staged(int y, int height, bool queued)
+{
+    if (queued)
+    {
+#if defined(HAVE_COMPOSITE_VIDEO_OUT) && !defined(BOOTLOADER)
+        videoout_mirror_rgb565(FBADDR(0, y), 0, y, LCD_WIDTH, height,
+                               LCD_WIDTH);
+#endif
+#ifdef HAVE_PODLINK_PLUGIN_TEST
+        podlink_plugin_test_lcd_present(FBADDR(0, y), 0, y, LCD_WIDTH,
+                                        height);
+#endif
+        if (!lcd_te_async_enabled())
+            displaylcd_wait_dma();
+    }
+    mutex_unlock(&lcd_mutex);
 }
 
 void lcd_experiment_present(int y, int height,
@@ -686,7 +796,7 @@ void lcd_update_rect(int x, int y, int width, int height)
     {
         uint16_t *stage = lcd_dblbuf[0];
 #ifdef HAVE_LCD_TE_QUEUE
-        bool queue = lock && lcd_te_supported();
+        bool queue = lock && lcd_te_supported() && !lcd_recording_idle;
         if (queue)
             stage = displaylcd_stage();
         else
@@ -807,13 +917,17 @@ extern void lcd_write_yuv420_lines(unsigned char const * const src[3],
                                    int width,
                                    int stride);
 
-/* Blit a YUV bitmap directly to the LCD */
-void lcd_blit_yuv(unsigned char * const src[3],
-                  int src_x, int src_y, int stride,
-                  int x, int y, int width, int height) ICODE_ATTR;
-void lcd_blit_yuv(unsigned char * const src[3],
-                  int src_x, int src_y, int stride,
-                  int x, int y, int width, int height)
+/* Blit a YUV bitmap directly to the LCD. */
+static void lcd_blit_yuv_internal(unsigned char *const src[3],
+                                  int src_x, int src_y, int stride,
+                                  int x, int y, int width, int height,
+                                  int top_rows, int bottom_rows, bool allow_async,
+                                  struct h264_lcd_timing *timing) ICODE_ATTR;
+static void lcd_blit_yuv_internal(unsigned char *const src[3],
+                                  int src_x, int src_y, int stride,
+                                  int x, int y, int width, int height,
+                                  int top_rows, int bottom_rows, bool allow_async,
+                                  struct h264_lcd_timing *timing)
 {
     unsigned int z;
     unsigned char const * yuv_src[3];
@@ -828,26 +942,41 @@ void lcd_blit_yuv(unsigned char * const src[3],
     bool videoout_yuv_mirrored = false;
 #endif
 
-    z = stride * src_y;
+    z = stride * (src_y + top_rows);
     yuv_src[0] = src[0] + z + src_x;
     yuv_src[1] = src[1] + (z >> 2) + (src_x >> 1);
     yuv_src[2] = src[2] + (yuv_src[1] - src[1]);
 
+    bool async = false;
+    uint16_t *stage = lcd_dblbuf[0];
     /* TODO: ISR()->panicf()->lcd_update() blocks forever */
     mutex_lock(&lcd_mutex);
     if (lcd_ispowered)
     {
-        displaylcd_wait_dma();
+#ifdef HAVE_LCD_TE_QUEUE
+        async = allow_async && lcd_te_async_enabled();
+        if (async)
+            stage = displaylcd_stage();
+        else
+#else
+        (void)allow_async;
+#endif
+            displaylcd_wait_dma();
+        out = stage;
 
 #if defined(HAVE_COMPOSITE_VIDEO_OUT) && !defined(BOOTLOADER)
         /* MPEG playback already supplies planar YUV420. Send those planes
          * directly to the qualified VP path instead of converting twice. */
-        videoout_yuv_mirrored = videoout_mirror_yuv420(
-            yuv_src[0], yuv_src[1], yuv_src[2], 0, 0, stride,
-            x, y, width, height);
+        if (!top_rows && !bottom_rows)
+            videoout_yuv_mirrored = videoout_mirror_yuv420(
+                yuv_src[0], yuv_src[1], yuv_src[2], 0, 0, stride,
+                x, y, width, height);
 #endif
 
-        int lines = height >> 1;
+        for (int row = 0; row < top_rows; row++, out += width)
+            memcpy(out, FBADDR(0, row), width * sizeof(*out));
+
+        int lines = (height - top_rows - bottom_rows) >> 1;
 
         do {
             lcd_write_yuv420_lines(yuv_src, out, width, stride);
@@ -857,32 +986,76 @@ void lcd_blit_yuv(unsigned char * const src[3],
             out += width << 1;
         } while (--lines);
 
+        for (int row = height - bottom_rows; row < height; row++, out += width)
+            memcpy(out, FBADDR(0, row), width * sizeof(*out));
+
 #if defined(HAVE_COMPOSITE_VIDEO_OUT) && !defined(BOOTLOADER)
         if (!videoout_yuv_mirrored)
-            videoout_mirror_rgb565(lcd_dblbuf[0], x, y, width,
-                                          original_height, width);
+            videoout_mirror_rgb565(stage, x, y, width, original_height, width);
 #endif
 
 #ifdef HAVE_PODLINK_PLUGIN_TEST
-        podlink_plugin_test_lcd_present(lcd_dblbuf[0], x, y, width, original_height);
+        podlink_plugin_test_lcd_present(stage, x, y, width, original_height);
 #endif
 #ifdef HAVE_LCD_TE_QUEUE
         if (lcd_te_supported())
         {
-            commit_dcache_range(lcd_dblbuf[0], width * height * 2);
-            displaylcd_submit(lcd_dblbuf[0], x, y, width, height, 0);
-            displaylcd_wait_dma();
+            commit_dcache_range(stage, width * height * 2);
+            if (timing)
+                timing->submit_us = USEC_TIMER;
+            displaylcd_submit(stage, x, y, width, height, 0);
+            if (!async)
+                displaylcd_wait_dma();
         }
         else
 #endif
         {
             displaylcd_setup(x, y, width, height);
+            if (timing)
+                timing->submit_us = USEC_TIMER;
             displaylcd_dma(width, height);
+            if (timing)
+                displaylcd_wait_dma();
+        }
+        /* A queued frame can outlive the caller's timing record. */
+        if (timing && !async)
+        {
+#ifdef HAVE_LCD_TE_QUEUE
+            timing->complete_us = lcd_dma_complete_usec;
+#else
+            timing->complete_us = USEC_TIMER;
+#endif
+            timing->submitted = true;
         }
     }
     mutex_unlock(&lcd_mutex);
 }
 
+
+void lcd_blit_yuv(unsigned char *const src[3], int src_x, int src_y,
+                  int stride, int x, int y, int width, int height)
+{
+    lcd_blit_yuv_internal(src, src_x, src_y, stride, x, y, width, height,
+                          0, 0, false, NULL);
+}
+
+#ifdef HAVE_LCD_TE_QUEUE
+void lcd_blit_video_timed(unsigned char *const planes[3],
+                          struct h264_lcd_timing *timing)
+{
+    lcd_blit_yuv_internal(planes, 0, 0, LCD_WIDTH, 0, 0,
+                          LCD_WIDTH, LCD_HEIGHT, 0, 0, false, timing);
+}
+
+void lcd_blit_video_bands_timed(unsigned char *const planes[3],
+                                int first, int end,
+                                struct h264_lcd_timing *timing)
+{
+    lcd_blit_yuv_internal(planes, 0, 0, LCD_WIDTH, 0, 0,
+                          LCD_WIDTH, LCD_HEIGHT, first, LCD_HEIGHT - end,
+                          true, timing);
+}
+#endif
 
 /*** hardware configuration ***/
 
@@ -937,6 +1110,9 @@ static void lcd_powersave(void)
     lcd_target_enable_clocks(false);
 
     lcd_ispowered = false;
+#ifdef HAVE_LCD_TE_QUEUE
+    lcd_hwscroll_forget();
+#endif
 
     mutex_unlock(&lcd_mutex);
 }
@@ -972,9 +1148,14 @@ void lcd_awake(void)
                                  // XXX: Do not change modes while data is being sent
     s5l_lcd_set_command_mode();
     lcd_run_seq(lcd_info->seq_awake);
+#ifdef HAVE_LCD_TE_QUEUE
+    if (lcd_recording_idle)
+        lcd_hwscroll_send(0x39, NULL, 0);
+#endif
     lcd_ispowered = true;       // XXX: we have to put the lcd_ispowered before the lcd_update()
 
 #ifdef HAVE_LCD_TE_QUEUE
+    lcd_hwscroll_reset();
     lcd_te_probe();
 #endif
 
@@ -1055,6 +1236,7 @@ void lcd_init_device(void)
 
     lcd_ispowered = true;
 #ifdef HAVE_LCD_TE_QUEUE
+    lcd_hwscroll_reset();
     lcd_te_probe();
 #endif
 #ifdef HAVE_PODLINK_PLUGIN_TEST

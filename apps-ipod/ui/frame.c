@@ -2,9 +2,13 @@
 #include "config.h"
 #include "plugins/rock_compat.h"
 #include "frame.h"
+#include "hwscroll.h"
 #include "perf.h"
 #include "system.h"
 #include <stddef.h>
+#ifdef HAVE_USB_PODLINK
+#include "screens/system/agents_background.h"
+#endif
 
 static struct ui_dirty_rect damage[NB_SCREENS];
 static bool flush_inhibited;
@@ -77,6 +81,7 @@ void ui_note_flush(unsigned int usec)
     flush_usec += usec;
     ++flush_count;
     ui_perf_note_submit(usec);
+    ui_hwscroll_flushed();
 }
 unsigned int ui_flush_count(void) { return flush_count; }
 unsigned int ui_render_usec(void) { return render_usec; }
@@ -92,13 +97,24 @@ void ui_flush_dirty(void)
         if (i == SCREEN_MAIN && (lcd_updates_held() || !lcd_active()))
             continue;
         struct ui_dirty_rect region;
-        if (ui_take_dirty_rects(i, &region))
+        if (!ui_take_dirty_rects(i, &region))
+            region = (struct ui_dirty_rect){0};
+#ifdef HAVE_USB_PODLINK
+        if (i == SCREEN_MAIN)
+            agents_background_overlay(&region, false);
+#endif
+        if (region.w > 0 && region.h > 0)
         {
             struct viewport *previous = screens[i].set_viewport(NULL);
             unsigned int start = USEC_TIMER;
+            ui_hwscroll_note_update();
             screens[i].update_rect(region.x, region.y, region.w, region.h);
             ui_note_flush(USEC_TIMER - start);
             screens[i].set_viewport(previous);
         }
+#ifdef HAVE_USB_PODLINK
+        if (i == SCREEN_MAIN)
+            agents_background_restore();
+#endif
     }
 }

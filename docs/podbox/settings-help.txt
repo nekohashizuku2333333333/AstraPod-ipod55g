@@ -297,8 +297,10 @@ How many steps Perceptual mode divides the range into. More steps mean finer
 control and more presses to cross the range. Used only in Perceptual mode.
 
 [shuffle]
-Plays the current list in a random order. Changing it reshuffles what is
-already playing rather than waiting for the next list.
+Off plays the queue in its original order. Songs mixes individual tracks.
+Albums mixes albums and plays their tracks in disc and track order. Changing
+this setting reorders the current queue. Repeat All mixes the albums again
+when the queue wraps.
 
 [repeat]
 What happens at the end of the list: stop, start again, repeat the one track,
@@ -436,10 +438,18 @@ finding a moment in a song, larger for crossing a long file.
 How quickly held seeking speeds up. Faster crosses an hour-long file in a
 moment but overshoots a three-minute song.
 
+[piezo without headphones]
+On, the Classic plays music, video sound and spoken menus through its click
+wheel beeper when the headphone jack is empty. Plugging in headphones switches
+the sound back to the jack. Unplugging switches to the beeper without pausing.
+The beeper runs at full strength except at minimum volume, which mutes it.
+USB DAC and digital dock playback keep their own outputs.
+
 [pause on headphone unplug]
 Pauses when whatever is playing is unplugged -- headphones, a USB DAC, a dock
 or a car -- so the music does not carry on without you or out of the iPod's
 socket. Pause and Resume carries on when the same one is plugged back in.
+Piezo Without Headphones takes priority when unplugging the headphone jack.
 
 [disable autoresume if phones not present]
 Stops the player resuming at power-on when nothing is plugged in, which
@@ -525,6 +535,54 @@ order.
 [sort documents]
 The order of the Documents list: by name either way, or the newest file
 first. Newest goes by when a file was last changed.
+
+[photo duration]
+Sets the time between pictures. Choose Manual to advance with the wheel.
+
+[photo repeat]
+Starts the photo slideshow again after the final picture.
+
+[photo transition]
+Changes how the next picture appears. Choose None, Cross Fade, Fade To
+Black, Zoom Out, Wipe Across, Wipe Center, or Random.
+
+[photo music]
+Off pauses music during the slideshow. Now Playing uses the
+current queue. On-The-Go reads the queue saved by the stock firmware.
+
+[photo shuffle]
+Shows pictures in random order during a slideshow.
+
+[media tv out]
+Stores the TV Out preference. This firmware displays media on the iPod
+screen.
+
+[media tv signal]
+Stores the preferred TV signal format. This firmware displays media on
+the iPod screen.
+
+[video tv screen]
+Stores the preferred TV aspect ratio. This firmware displays media on
+the iPod screen.
+
+[picture scaling]
+Fit shows the whole picture and preserves its aspect ratio.
+Fill crops the edges to cover the screen and preserves the aspect ratio.
+Stretch covers the screen by scaling each dimension independently.
+During playback, press Select to show Picture Scaling and turn the
+wheel to change the mode.
+
+[video alternate audio]
+Stores the alternate audio preference. The player uses the first
+supported audio track.
+
+[video captions]
+Stores the captions preference. The player cannot render closed
+captions.
+
+[video subtitles]
+Stores the subtitle preference. The player cannot render subtitle
+tracks.
 
 [sort images]
 The order of the Images list: by name either way, or the newest picture
@@ -720,8 +778,9 @@ The order of the shows in Podcasts: by name, or the show with the newest
 episode first. Newest goes by when an episode's file arrived on the player.
 
 [sort ignoring articles]
-Sorts artists and albums as if a leading "The", "A" or "An" were not there, so
-The Beatles sits among the Bs. The names still show in full.
+Sorts artists, albums and the main Songs list as if a leading "The", "A" or
+"An" were not there, so The Beatles sits among the Bs. The names still show
+in full.
 
 Applies to the Music lists and By First Letter. The carousel has its own.
 
@@ -1260,6 +1319,9 @@ the list too.
 Whether the lyrics screen follows the theme, inverts it, or uses plain black on
 white or white on black.
 
+Under Classic and Fruit Company, any mode but Theme also drops the status bar,
+the progress bar and the blue bar on the current line.
+
 [lyric align]
 Whether lyric lines are aligned left, centred or right.
 
@@ -1389,12 +1451,39 @@ Everything shows all of them.
 Reveals the debug screens under System. They read hardware and internal state;
 nothing there is needed in normal use.
 
+[time zone]
+Choose a region and city for the clock, alarms and calendar. The player
+adjusts for daylight saving automatically. Changing the city keeps the
+same instant on the clock.
+
+[follow computer time zone]
+Use the connected computer's time zone when syncing the clock with
+HerdRemote. Switch off to keep your chosen city while the clock still
+syncs.
+
 [sync time from computer]
 Sets the player's clock from a connected computer running HerdRemote. On by
 default. Switch off to set the date and time manually.
 
 [time format]
 Whether times are shown on a 12- or 24-hour clock.
+
+[time in title]
+Shows the time in the status bar in place of the screen's title. The title
+still shows for two seconds when a screen opens, and for a few seconds after
+the wheel turns. Changes nothing on a theme whose bar has a clock of its own,
+such as Scrim.
+
+[contacts sort]
+Under Fruit Company, the order of Extras > Contacts. First lists a contact as
+"Anna Zimmer", by first name; Last lists "Zimmer, Anna", by last name.
+Contacts are the vCard (.vcf) files in the Contacts folder of the player's
+disk, as iTunes syncs them.
+
+[voice memo quality]
+Under Fruit Company, the sound of a new Voice Memo. Low records at 22 kHz,
+half the size; High records at 44.1 kHz. Either way a memo is mono, as the
+headset has one microphone.
 
 [lang]
 The language of the interface. Loading one replaces the built-in English.
@@ -1407,17 +1496,6 @@ tagged recently.
 [default browser]
 Which browser the root and the now-playing screen return to: Music, Files or
 Playlists.
-
-[wps select action]
-What a press of Select does on the now-playing screen: go back to the
-previous screen as Menu does, or to the browser last used, to Music,
-Album Covers or Files, open the lyrics, the queue or Theme Options, or one
-of the now-playing menu's other actions. Theme Options says Unavailable when
-the theme has none. Holding Select always opens the now-playing menu.
-
-[context_wps]
-What pressing Select and Play together does on the now-playing screen: any
-of the actions Select offers, or the whole now-playing menu, or nothing.
 
 [shortcuts instead of quickscreen]
 Whether a long press opens the quick screen or the shortcuts menu.
@@ -1720,8 +1798,8 @@ Slow. Use it after changing Fast Build, which only affects thumbnails made from
 then on, or if the cached images themselves look wrong.
 
 [action: Rescan Books, Documents & Images]
-Rebuilds the Books lists and the flat Documents and Images lists from a walk
-of the disk.
+Rebuilds the Books lists and the flat Documents, Images and Videos lists from
+a walk of the disk.
 
 It reruns itself after a USB session, which is when files normally change, so
 this is for when they changed some other way.
@@ -2143,6 +2221,14 @@ The clock is what timestamps play counts and what the status bar reads from.
 [animations]
 Enables animated transitions between screens and pages.
 
+[fruit home itunes u]
+Shows iTunes U on the Fruit Company main menu when the library contains a course.
+
+[native theme]
+Chooses the built-in interface theme: Scrim, Classic, Fruit Company
+or Fruit Company Ultra.
+Custom themes in .rockbox/native-themes also appear here.
+
 [status bar cover tint]
 Uses colours from the playing track’s cover in the status bar.
 
@@ -2307,3 +2393,11 @@ folder.
 
 [action: Save Recording Preset]
 Saves the current recording settings in a file you can load again.
+
+[action: Music Menu]
+Under Fruit Company, the rows of the Music menu: Select ticks or clears one.
+Reset Menu puts back the original iPod's, which is all of them.
+
+[action: Advanced Settings]
+Under Fruit Company, AstraPod's own settings: every setting the other themes
+show under Settings, Theme Settings among them.

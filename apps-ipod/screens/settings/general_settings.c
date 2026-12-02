@@ -57,6 +57,7 @@
 #include "screens/system/sound_library.h"
 #include "screens/system/sound_scan.h"
 #include "database/sound_index.h"
+#include "widgets/option_select.h"      /* OPTION_IN_PLACE_MAX */
 #include "viewers/playback_viewer/pv_index.h"  /* the Playback Report's two */
 #include "viewers/playback_viewer/pv_names.h"  /* caches, cleared together */
 
@@ -350,7 +351,7 @@ MENUITEM_FUNCTION_DYNTEXT_W_PARAM(hotkey_tree_item, 0,
                                   tree_context_menu_do_setting, (void*)0,
                                   tree_hotkey_get_name,
                                   tree_hotkey_speak_item,
-                                  (void*)0, NULL, Icon_NOICON,
+                                  (void*)0, NULL, ICON_GLYPH(0x0169),
                   .settings = {.variable = &global_settings.hotkey_tree});
 static int clear_start_directory(void)
 {
@@ -525,7 +526,7 @@ static char *tv_out_toggle_name(int selected_item, void *data,
 
 MENUITEM_FUNCTION_DYNTEXT(tv_out_toggle_item, 0, tv_out_toggle,
                           tv_out_toggle_name, NULL, NULL, NULL,
-                          Icon_NOICON);
+                          ICON_GLYPH(0x00C2));
 MENUITEM_SETTING(tv_out_size, &global_settings.tv_out_size, NULL);
 #ifdef HAVE_VIDEOOUT_STANDARD
 MENUITEM_SETTING(tv_standard, &global_settings.tv_standard, NULL);
@@ -611,7 +612,7 @@ static int usb_dac_toggle_callback(int action,
 
 MENUITEM_FUNCTION_DYNTEXT(usb_dac_toggle_item, 0, usb_dac_toggle,
                           usb_dac_toggle_name, NULL, NULL,
-                          usb_dac_toggle_callback, Icon_NOICON);
+                          usb_dac_toggle_callback, ICON_GLYPH(0x00C2));
 MAKE_MENU(usb_dac_menu, ID2P(LANG_USB_DAC_OUTPUT), 0, Icon_NOICON,
           &usb_dac_output, &usb_dac_toggle_item);
 #endif
@@ -699,9 +700,9 @@ static int debug_log_all_off_item(void)
 }
 
 MENUITEM_FUNCTION_DYNTEXT(debug_log_left, 0, debug_log_nothing,
-                          debug_log_left_name, NULL, NULL, NULL, Icon_NOICON);
+                          debug_log_left_name, NULL, NULL, NULL, ICON_GLYPH(0x016B));
 MENUITEM_FUNCTION_DYNTEXT(debug_log_files, 0, debug_log_nothing,
-                          debug_log_files_name, NULL, NULL, NULL, Icon_NOICON);
+                          debug_log_files_name, NULL, NULL, NULL, ICON_GLYPH(0x016C));
 MENUITEM_FUNCTION(debug_log_all_off_func, 0, ID2P(LANG_DEBUG_LOG_ALL_OFF),
                   debug_log_all_off_item, NULL, Icon_NOICON);
 
@@ -810,7 +811,7 @@ MENUITEM_SETTING(start_screen, &global_settings.start_in_screen, NULL);
 MENUITEM_SETTING(poweroff, &global_settings.poweroff, NULL);
 MENUITEM_FUNCTION_DYNTEXT(sleeptimer_toggle, 0, toggle_sleeptimer,
                           sleeptimer_getname, sleeptimer_voice, NULL,
-                          NULL, Icon_NOICON);
+                          NULL, ICON_GLYPH(0x01EA));
 MENUITEM_SETTING(sleeptimer_duration,
                  &global_settings.sleeptimer_duration,
                  sleeptimer_duration_cb);
@@ -993,38 +994,6 @@ MENUITEM_SETTING(browser_default,
 /* What Select, and Select and Play pressed together, do from the now-playing
    screen; selecting a row opens the list of actions. Named without its value,
    as the setting rows are: data is the row's lang id. */
-static char *wps_button_get_name(int selected_item, void *data,
-                                 char *buffer, size_t buffer_len)
-{
-    (void)selected_item;
-    (void)buffer;
-    (void)buffer_len;
-    return str((intptr_t)data);
-}
-
-static int wps_button_speak_item(int selected_item, void *data)
-{
-    (void)selected_item;
-    talk_id((intptr_t)data, false);
-    return 0;
-}
-
-MENUITEM_FUNCTION_DYNTEXT_W_PARAM(wps_select_action, 0,
-                                  wps_select_do_setting, (void*)0,
-                                  wps_button_get_name,
-                                  wps_button_speak_item,
-                                  (void*)LANG_WPS_SELECT_ACTION, NULL,
-                                  Icon_NOICON,
-                  .settings = {.variable = &global_settings.wps_select_action});
-
-MENUITEM_FUNCTION_DYNTEXT_W_PARAM(hotkey_wps_item, 0,
-                                  wps_context_menu_do_setting, (void*)0,
-                                  wps_button_get_name,
-                                  wps_button_speak_item,
-                                  (void*)LANG_HOTKEY_WPS, NULL, Icon_NOICON,
-                  .settings = {.variable = &global_settings.context_wps});
-
-
 /* Which picture the screen shows, and where its album cover is looked for
  * first. Properties of this screen rather than of the theme: no skin sets
  * either, and a theme that wanted to could not. */
@@ -1042,8 +1011,6 @@ MAKE_MENU(wps_appearance_link, ID2P(LANG_APPEARANCE), 0, Icon_NOICON,
 
 MAKE_MENU(wps_settings, ID2P(LANG_WPS), 0, Icon_Playback_menu
             ,&browser_default
-            ,&wps_select_action
-            ,&hotkey_wps_item
             ,&wps_appearance_link
             );
 
@@ -1080,21 +1047,21 @@ static const int album_sort_ctx_lang[DB_ALBUM_CTX_COUNT] = {
     [DB_ALBUM_CTX_COMPOSER]    = LANG_ID3_COMPOSER,
 };
 
-static int album_sort_ctx_option(void *param)
+static const struct opt_items album_sort_orders[] = {
+    { STR(LANG_SORT_USE_DEFAULT) },
+    { STR(LANG_NAME) },
+    { STR(LANG_SORT_BY_YEAR_ASC) },
+    { STR(LANG_SORT_BY_YEAR_DESC) },
+    { STR(LANG_ARTIST_PLUS_NAME) },
+    { STR(LANG_ARTIST_PLUS_YEAR) },
+    { STR(LANG_ARTIST_PLUS_YEAR_DESC) },
+};
+
+/* How many of album_sort_orders `ctx` offers, and which one it has */
+static int album_sort_ctx_choice(int ctx, int *choice)
 {
-    static const struct opt_items orders[] = {
-        { STR(LANG_SORT_USE_DEFAULT) },
-        { STR(LANG_NAME) },
-        { STR(LANG_SORT_BY_YEAR_ASC) },
-        { STR(LANG_SORT_BY_YEAR_DESC) },
-        { STR(LANG_ARTIST_PLUS_NAME) },
-        { STR(LANG_ARTIST_PLUS_YEAR) },
-        { STR(LANG_ARTIST_PLUS_YEAR_DESC) },
-    };
-    int ctx = (int)(intptr_t)param;
     int order = browser_db_album_sort_get(ctx);
-    int count = ARRAYLEN(orders);
-    int choice;
+    int count = ARRAYLEN(album_sort_orders);
 
     /* Default, Name and the two year orders: see
      * browser_db_album_sort_artist_first_moot(). */
@@ -1107,36 +1074,61 @@ static int album_sort_ctx_option(void *param)
     /* a hand-edited slot past the last order shows as Default */
     if (order + 1 >= count)
         order = -1;
-    choice = order + 1;
+    *choice = order + 1;
+    return count;
+}
 
+/* A context with few enough orders steps in place; the others open the
+ * option screen. */
+static int album_sort_ctx_option(void *param)
+{
+    int ctx = (int)(intptr_t)param;
+    int choice;
+    int count = album_sort_ctx_choice(ctx, &choice);
+
+    if (count <= OPTION_IN_PLACE_MAX)
+        choice = (choice + 1) % count;
     /* set_option() returns true only when USB took over the screen. */
-    if (!set_option(str(album_sort_ctx_lang[ctx]), &choice, RB_INT,
-                    orders, count, NULL))
-    {
-        browser_db_album_sort_set(ctx, choice - 1);
-        settings_save();
-    }
+    else if (set_option(str(album_sort_ctx_lang[ctx]), &choice, RB_INT,
+                        album_sort_orders, count, NULL))
+        return 0;
+    browser_db_album_sort_set(ctx, choice - 1);
+    settings_save();
     return 0;
+}
+
+static const char *album_sort_ctx_value(void *param, int *voice)
+{
+    int choice;
+    if (album_sort_ctx_choice((int)(intptr_t)param, &choice) >
+        OPTION_IN_PLACE_MAX)
+        return NULL;
+    *voice = album_sort_orders[choice].voice_id;
+    return (const char *)P2STR(album_sort_orders[choice].string);
 }
 
 MENUITEM_FUNCTION_W_PARAM(album_sort_root, 0, ID2P(LANG_ALL_ALBUMS),
                           album_sort_ctx_option,
                           (void*)(intptr_t)DB_ALBUM_CTX_ROOT, NULL, Icon_NOICON,
-                  .settings = {.variable = &global_settings.database_album_sort_ctx});
+                  .settings = {.variable = &global_settings.database_album_sort_ctx,
+                               .value = album_sort_ctx_value});
 MENUITEM_FUNCTION_W_PARAM(album_sort_artist, 0, ID2P(LANG_ID3_ARTIST),
                           album_sort_ctx_option,
                           (void*)(intptr_t)DB_ALBUM_CTX_ARTIST, NULL, Icon_NOICON,
-                  .settings = {.variable = &global_settings.database_album_sort_ctx});
+                  .settings = {.variable = &global_settings.database_album_sort_ctx,
+                               .value = album_sort_ctx_value});
 MENUITEM_FUNCTION_W_PARAM(album_sort_albumartist, 0, ID2P(LANG_ID3_ALBUMARTIST),
                           album_sort_ctx_option,
                           (void*)(intptr_t)DB_ALBUM_CTX_ALBUMARTIST, NULL,
                           Icon_NOICON,
-                  .settings = {.variable = &global_settings.database_album_sort_ctx});
+                  .settings = {.variable = &global_settings.database_album_sort_ctx,
+                               .value = album_sort_ctx_value});
 MENUITEM_FUNCTION_W_PARAM(album_sort_composer, 0, ID2P(LANG_ID3_COMPOSER),
                           album_sort_ctx_option,
                           (void*)(intptr_t)DB_ALBUM_CTX_COMPOSER, NULL,
                           Icon_NOICON,
-                  .settings = {.variable = &global_settings.database_album_sort_ctx});
+                  .settings = {.variable = &global_settings.database_album_sort_ctx,
+                               .value = album_sort_ctx_value});
 MENUITEM_SETTING(database_sort_albums_by,
                  &global_settings.database_sort_albums_by, NULL);
 MAKE_MENU(album_sort_menu, ID2P(LANG_SORT_ALBUMS_BY_SHORT), 0, Icon_NOICON,

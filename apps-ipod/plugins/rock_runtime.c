@@ -1,5 +1,7 @@
 /* AstraPod foreground plugin runtime. GNU GPL version 2 or later. */
 #include "plugins/rock_compat.h"
+#include "plugins/rock_video_log.h"
+#include "plugins/app_tray.h"
 #include "plugins/rock_iram.h"
 #include "plugins/rock_iram_layout.h"
 #include "plugins/rock_large_stack.h"
@@ -15,13 +17,20 @@
 #include "plugins/sdk/plugin.h"
 #include "rock-compat/rock_fingerprint.h"
 #include "core_alloc.h"
+#include "crumbs.h"
 #include "draw/resize.h"
 #include "plugins/quake/quake_heap.h"
 #include "files/filetypes.h"
+#include "metadata/chapters.h"
+#include "metadata/cuesheet.h"
+#include "metadata/mp4_chapters.h"
 #include "root_menu.h"
+#include "screens/playback/quick_screen.h"
+#include "settings/video_picture.h"
 #include "pcm_waveform.h"
 #include "sound.h"
 #include "timer.h"
+#include "piezo.h"
 #include "speech/language.h"
 #include "lang.h"
 #include "system/activity.h"
@@ -29,6 +38,10 @@
 #include "widgets/folder_select.h"
 #include "widgets/splash.h"
 #include "system/core_map.h"
+#include "ui/native_theme_runtime.h"
+#ifdef HAVE_USB_PODLINK
+#include "system/podlink_time.h"
+#endif
 
 #ifdef ROCK_COMPAT_GENERATED
 #include "rock_compat_sync.h"
@@ -48,7 +61,16 @@ bool rock_host_header_valid(const struct plugin_header *header);
 #endif
 
 #define ROCK_BUFFER_ALIGNMENT 8
+#define ROCK_VIDEO_MODULE PLUGIN_APPS_DIR "/h264_player.rock"
 #define ROCK_HEAP_LIMIT (2 * 1024 * 1024)
+#define ROCK_VIDEO_HEAP_LIMIT (10u * 1024 * 1024)
+
+enum video_crumb_phase {
+    VIDEO_CRUMB_ENTER = 1,
+    VIDEO_CRUMB_RETURN,
+    VIDEO_CRUMB_DRAINED,
+    VIDEO_CRUMB_UI_RESTORED,
+};
 
 static const unsigned char fingerprint[] = ROCK_FINGERPRINT;
 static const char arena_owner[] = "Rockbox plugin";
@@ -58,6 +80,9 @@ static size_t tail_size;
 static int engine_heap;
 static unsigned int foreground_owner;
 static bool usb_taken;
+#ifdef HAVE_HW_H264
+static const struct rock_video_request *current_video;
+#endif
 static unsigned int mpeg_owner;
 static void (*mpeg_drain)(void);
 
@@ -399,7 +424,13 @@ void rock_flush_settings(void)
 {
 #ifdef ROCK_COMPAT_GENERATED
     if (!usb_taken)
+    {
+        bool was_shuffled = global_settings.playlist_shuffle;
         rock_compat_flush(&settings_view, &settings_baseline, &global_settings);
+        if (global_settings.playlist_shuffle != was_shuffled)
+            global_settings.shuffle_mode = global_settings.playlist_shuffle ?
+                                           SHUFFLE_SONGS : SHUFFLE_OFF;
+    }
 #endif
 }
 
@@ -446,9 +477,9 @@ void rock_usb_takeover(void)
 #endif
     rock_mpeg_end();
     rock_lua_track_event(false);
-    rock_h264_end();
     rock_media_shutdown();
     rock_execution_end();
+    rock_h264_end();
     rock_hid_close();
     rock_podlink_close();
     rock_flush_settings();
@@ -458,36 +489,42 @@ void rock_usb_takeover(void)
     rock_close_files();
 }
 
-static long rock_iram_button_event(long event)
+static long rock_input_event(long event)
 {
     if (event == SYS_USB_CONNECTED)
         rock_iram_defer_usb(button_get_data());
+#ifdef HAVE_USB_PODLINK
+    /* Raw plugin input bypasses the native UI clock poll. */
+    else if (thread_self() == foreground_owner && rock_ui_raw())
+        podlink_time_sync();
+#endif
     return event;
 }
 
 static long rock_button_get(bool block)
 {
     return usb_taken ? SYS_USB_CONNECTED :
-                       rock_iram_button_event(button_get(block));
+                       rock_input_event(button_get(block));
 }
 
 static long rock_button_get_w_tmo(int timeout)
 {
     return usb_taken ? SYS_USB_CONNECTED :
-                       rock_iram_button_event(button_get_w_tmo(timeout));
+                       rock_input_event(button_get_w_tmo(timeout));
 }
 
 static int rock_get_action(int context, int timeout)
 {
-    return usb_taken ? SYS_USB_CONNECTED :
-                       rock_iram_button_event(get_action(context, timeout));
+    if (usb_taken)
+        return SYS_USB_CONNECTED;
+    return rock_input_event(get_action(context, timeout));
 }
 
 static int rock_get_custom_action(int context, int timeout,
                                   const struct button_mapping *(*map)(int))
 {
     return usb_taken ? SYS_USB_CONNECTED :
-                       rock_iram_button_event(get_custom_action(context, timeout, map));
+                       rock_input_event(get_custom_action(context, timeout, map));
 }
 
 #ifdef HAVE_SW_POWEROFF
@@ -519,14 +556,68 @@ static void *rock_get_buffer(size_t *size)
     return tail_size ? tail : NULL;
 }
 
+#ifdef HAVE_HW_H264
+static void *rock_claim_video_scratch(size_t bytes)
+{
+    /* The module's VPU, AAC and PCM buffers share one pinned allocation. */
+    if (foreground_owner != thread_self() || engine_heap ||
+        !bytes || bytes > ROCK_VIDEO_HEAP_LIMIT)
+        return NULL;
+
+    int handle = core_alloc(bytes);
+    if (handle <= 0)
+        return NULL;
+    void *scratch = core_get_data_pinned(handle);
+    engine_heap = handle;
+    if (usb_taken)
+        return NULL;
+    rock_h264_begin(scratch, bytes);
+    rock_h264_audio_begin(scratch, bytes);
+    return scratch;
+}
+#endif
+
 static void *rock_claim_scratch(size_t minimum, size_t preferred,
                                 size_t *granted)
 {
     if (!granted)
         return NULL;
     *granted = 0;
+    if (usb_taken)
+        return NULL;
+#ifdef HAVE_HW_H264
+    if (filename && !strcmp(filename, ROCK_VIDEO_MODULE))
+    {
+        size_t free_bytes = core_available();
+        size_t largest = core_allocatable();
+        void *scratch = rock_claim_video_scratch(minimum);
+        if (scratch)
+            *granted = minimum;
+        if (!scratch || (current_video && current_video->probe))
+        {
+            const char *path = current_video && current_video->path ?
+                               current_video->path : "(file picker)";
+            const char *log = !strncmp(path, "/Videos/_probe/", 15) ?
+                              "/Videos/_probe/results.log" : ROCK_VIDEO_LOG;
+            int fd = rock_open(log, O_WRONLY | O_CREAT | O_APPEND);
+            if (fd >= 0)
+            {
+                rock_fdprintf(fd, "\n%s stage=core-alloc code=%d "
+                              "free=%lu largest=%lu limit=%lu "
+                              "requested=%lu granted=%lu\n",
+                              path, scratch ? 0 : -1,
+                              (unsigned long)free_bytes, (unsigned long)largest,
+                              (unsigned long)ROCK_VIDEO_HEAP_LIMIT,
+                              (unsigned long)minimum,
+                              (unsigned long)*granted);
+                rock_close(fd);
+            }
+        }
+        return scratch;
+    }
+#endif
     size_t bytes = MIN(preferred, tail_size) & ~(ROCK_BUFFER_ALIGNMENT - 1);
-    if (usb_taken || !bytes || bytes < minimum)
+    if (!bytes || bytes < minimum)
         return NULL;
     void *result = tail;
     tail += bytes;
@@ -602,11 +693,65 @@ static int rock_do_menu(const struct menu_item_ex *menu, int *selected,
     if (usb_taken)
         return MENU_ATTACHED_USB;
     struct rock_native_scope scope = rock_modal_begin();
+    bool first_page = rock_display_first_page();
     int result = do_menu(menu, selected, parent, hide_theme);
     if (result == MENU_ATTACHED_USB)
         rock_usb_takeover();
-    rock_modal_end(&scope);
+    rock_modal_end_with_resume(&scope, first_page ? ROCK_RESUME_DISCARD
+                                                 : ROCK_RESUME_PRESENT);
     return result;
+}
+
+static int rock_video_resume_menu(void)
+{
+    MENUITEM_STRINGLIST(menu, ID2P(LANG_RESUME_PLAYBACK), NULL,
+                        ID2P(LANG_RESUME_PLAYBACK), ID2P(LANG_RESTART_PLAYBACK));
+    return rock_do_menu(&menu, NULL, NULL, false);
+}
+
+static bool rock_video_control_centre(void)
+{
+    if (usb_taken)
+        return false;
+
+    rock_flush_settings();
+    struct rock_native_scope scope = rock_display_native_begin(true);
+    if (quick_screen_quick(ACTION_WPS_QUICKSCREEN) == QUICKSCREEN_IN_USB)
+        rock_usb_takeover();
+    /* Direct YUV blits bypass the framebuffer. The player repaints its
+     * cached frame after it regains the display. */
+    rock_modal_end_with_resume(&scope, ROCK_RESUME_SILENT);
+    return !usb_taken;
+}
+
+static int rock_video_picture_mode(int step)
+{
+    int mode = global_settings.video_picture_mode;
+    if (step && !usb_taken)
+    {
+        mode = (mode + step + VIDEO_PICTURE_COUNT) % VIDEO_PICTURE_COUNT;
+        global_settings.video_picture_mode = mode;
+        settings_save();
+    }
+    return mode;
+}
+
+static bool rock_video_themed_controls(void)
+{
+    return ui_theme_style(UI_STYLE_WPS_LAYOUT) == UI_WPS_LAYOUT_CLASSIC ||
+           ui_wheel_navigation();
+}
+
+/* Classic and Fruit Company draw the stock movie overlay. */
+static const struct video_stock_osd *rock_video_stock_osd(void)
+{
+#ifdef HAVE_HW_H264
+    const char *theme = ui_theme_active_name();
+    if (!strcmp(theme, ui_theme_builtin_name(UI_THEME_CLASSIC)) ||
+        !strcmp(theme, ui_theme_builtin_name(UI_THEME_FRUIT_COMPANY)))
+        return &video_stock_osd;
+#endif
+    return NULL;
 }
 
 static bool rock_set_int(const unsigned char *title, const char *unit, int voice_unit,
@@ -672,7 +817,8 @@ static const struct settings_list *rock_find_setting(const void *variable)
 #define ROCK_FIND_MEMBER(member) \
     if (variable == &settings_view.member) \
         return find_setting(&global_settings.member)
-    ROCK_FIND_MEMBER(playlist_shuffle);
+    if (variable == &settings_view.playlist_shuffle)
+        return find_setting(&global_settings.shuffle_mode);
     ROCK_FIND_MEMBER(repeat_mode);
     ROCK_FIND_MEMBER(brightness);
     ROCK_FIND_MEMBER(backlight_timeout);
@@ -680,6 +826,8 @@ static const struct settings_list *rock_find_setting(const void *variable)
     ROCK_FIND_MEMBER(backlight_on_button_hold);
 #undef ROCK_FIND_MEMBER
 #endif
+    if (variable == &global_settings.playlist_shuffle)
+        return find_setting(&global_settings.shuffle_mode);
     return find_setting(variable);
 }
 
@@ -767,7 +915,7 @@ static void rock_progress(int current, int total, const char *fmt, ...)
     va_end(args);
 
     rock_list_release(false);
-    struct rock_native_scope scope = rock_display_native_begin();
+    struct rock_native_scope scope = rock_display_native_begin(false);
     splash_progress(current, total, "%s", text);
     rock_display_native_end(&scope, ROCK_RESUME_SILENT);
 }
@@ -809,6 +957,53 @@ static bool rock_select_db_folders(bool autoresume)
 static bool rock_image_decoder_open(const char *name,
                                     struct rock_image_decoder_request *request);
 static void rock_image_decoder_close(void);
+
+static bool rock_app_tray_available(void)
+{
+    return foreground_owner && thread_self() == foreground_owner && !usb_taken;
+}
+
+static bool rock_app_tray_writable(void)
+{
+    if (!rock_app_tray_available() || usb_host_wants_storage())
+        return false;
+#ifdef HAVE_USBSTACK
+    if (usb_exclusive_storage())
+        return false;
+#endif
+    return true;
+}
+
+static bool rock_app_tray_register(const struct rock_tray_bitmap *frames,
+                                   unsigned count)
+{
+    return rock_app_tray_writable() &&
+           app_tray_register8(filename, frames, count);
+}
+
+static bool rock_app_tray_register12(const struct rock_tray_icon12 *frames,
+                                     unsigned count)
+{
+    return rock_app_tray_writable() &&
+           app_tray_register(filename, frames, count);
+}
+
+static bool rock_app_tray_set(unsigned frame)
+{
+    return rock_app_tray_writable() && app_tray_set(filename, frame);
+}
+
+static int rock_app_tray_get(void)
+{
+    return rock_app_tray_available() ? app_tray_get(filename, get_time()) : -1;
+}
+
+static bool rock_app_background_schedule(const struct rock_tray_rule *rules,
+                                         unsigned count)
+{
+    return rock_app_tray_writable() &&
+           app_background_schedule(filename, rules, count, get_time());
+}
 
 static const struct plugin_api api = {
 #define ROCK_DIRECT(name) .name = name,
@@ -970,6 +1165,7 @@ struct rock_invocation {
     struct plugin_header *module;
     const char *path;
     const char *file;
+    struct rock_video_request *video;
     fb_data *saved_pixels;
     fb_data *widget_pixels;
     bool shell;
@@ -1003,7 +1199,8 @@ static int invoke_module(void *opaque)
     rock_h264_begin(tail, tail_size);
     rock_h264_audio_begin(tail, tail_size);
     rock_begin_settings();
-    rock_display_start(call->saved_pixels, call->widget_pixels);
+    bool video = !strcmp(call->path, ROCK_VIDEO_MODULE);
+    rock_display_start(call->saved_pixels, call->widget_pixels, video);
     button_clear_pressed();
     rock_action_reset();
 
@@ -1014,7 +1211,35 @@ static int invoke_module(void *opaque)
     (void)call->shell;
 #endif
     push_activity_without_refresh(ACTIVITY_PLUGIN);
-    int result = call->module->entry_point(call->file);
+    bool themed_video = video && !call->video && rock_video_themed_controls();
+    struct rock_video_request fallback = {
+        .path = call->file,
+        .battery_level = battery_level,
+        .result = ROCK_VIDEO_FAILED,
+        .themed_controls = themed_video,
+        .accent = themed_video ? ui_theme_rgb565(UI_COLOR_WPS_ACCENT) : 0,
+        .resume_menu = themed_video ? rock_video_resume_menu : NULL,
+        .control_centre = rock_video_control_centre,
+        .picture_mode = rock_video_picture_mode,
+        .stock_osd = themed_video ? rock_video_stock_osd() : NULL,
+    };
+    const void *parameter = call->file;
+    if (video)
+        parameter = call->video ? call->video : &fallback;
+#ifdef HAVE_HW_H264
+    if (video)
+        current_video = parameter;
+#endif
+    if (video)
+        crumb(CR_VIDEO_PHASE, VIDEO_CRUMB_ENTER);
+    int result = call->module->entry_point(parameter);
+    if (video)
+        crumb(CR_VIDEO_PHASE, VIDEO_CRUMB_RETURN);
+#ifdef HAVE_HW_H264
+    current_video = NULL;
+    if (video)
+        video_stock_osd_release();
+#endif
     if (get_current_activity() == ACTIVITY_PLUGIN)
         pop_current_activity_without_refresh();
 #ifdef HAVE_PODLINK_PLUGIN_TEST
@@ -1023,9 +1248,11 @@ static int invoke_module(void *opaque)
 #endif
     rock_mpeg_end();
     rock_lua_track_event(false);
-    rock_h264_end();
     rock_media_shutdown();
     rock_execution_end();
+    rock_h264_end();
+    if (video)
+        crumb(CR_VIDEO_PHASE, VIDEO_CRUMB_DRAINED);
     rock_hid_close();
     rock_podlink_close();
     if (usb_taken)
@@ -1038,7 +1265,9 @@ static int invoke_module(void *opaque)
     rock_quake_heap_release();
     rock_list_discard();
     button_clear_pressed();
-    rock_display_stop();
+    rock_display_stop(result == PLUGIN_OK);
+    if (video)
+        crumb(CR_VIDEO_PHASE, VIDEO_CRUMB_UI_RESTORED);
     if (engine_heap)
     {
         core_unpin(engine_heap);
@@ -1057,7 +1286,7 @@ static int invoke_module(void *opaque)
 static int run_rock(const char *path, const char *file,
                     unsigned char *arena, size_t capacity,
                     fb_data *saved_pixels, fb_data *widget_pixels, bool shell,
-                    bool overlay)
+                    bool overlay, struct rock_video_request *video)
 {
 #ifdef HAVE_USBSTACK
     if (usb_exclusive_storage())
@@ -1130,10 +1359,13 @@ static int run_rock(const char *path, const char *file,
         decoder_capacity = capacity - ROCK_IMAGE_DECODER_OFFSET;
         tail_size = decoder_base - tail;
     }
+    rock_display_init();
     *module->api = &api;
 
     struct rock_invocation call = {
-        module, path, file, saved_pixels, widget_pixels, shell
+        .module = module, .path = path, .file = file, .video = video,
+        .saved_pixels = saved_pixels, .widget_pixels = widget_pixels,
+        .shell = shell,
     };
     if (resident)
         rock_tsr_begin(handle, module);
@@ -1164,7 +1396,8 @@ unload:
     return result;
 }
 
-static int rock_open_foreground(const char *path, const char *file, bool shell)
+static int rock_open_foreground(const char *path, const char *file, bool shell,
+                                bool quiet, struct rock_video_request *video)
 {
 #ifdef HAVE_PODLINK_PLUGIN_TEST
     if (!podlink_plugin_test_claim(shell))
@@ -1181,7 +1414,7 @@ static int rock_open_foreground(const char *path, const char *file, bool shell)
         rock_overlay_begin();
         rock_clear_handoff();
         result = run_rock(path, file, arena, capacity, caller_pixels,
-                          widget_pixels, shell, false);
+                          widget_pixels, shell, false, video);
         const struct rock_handoff *next = NULL;
         if (result == PLUGIN_CHAIN_OVERLAY)
         {
@@ -1190,7 +1423,7 @@ static int rock_open_foreground(const char *path, const char *file, bool shell)
                 result = run_rock(launch.path,
                                   launch.has_parameter ? launch.parameter : NULL,
                                   arena, capacity, caller_pixels, widget_pixels,
-                                  shell, true);
+                                  shell, true, NULL);
             if (result == PLUGIN_CHAIN_OVERLAY)
                 result = PLUGIN_ERROR;
         }
@@ -1204,7 +1437,8 @@ static int rock_open_foreground(const char *path, const char *file, bool shell)
             {
                 result = run_rock(next->module, next->path[0] ? next->path : NULL,
                                   arena, capacity,
-                                  caller_pixels, widget_pixels, false, false);
+                                  caller_pixels, widget_pixels,
+                                  false, false, NULL);
                 if (result == PLUGIN_GOTO_PLUGIN ||
                     result == PLUGIN_CHAIN_OVERLAY)
                     result = PLUGIN_ERROR;
@@ -1225,10 +1459,10 @@ static int rock_open_foreground(const char *path, const char *file, bool shell)
                      native == GO_TO_WPS ? PLUGIN_GOTO_WPS : PLUGIN_OK;
         }
         rock_clear_handoff();
-        if (result == PLUGIN_ERROR && !shell)
+        if (result == PLUGIN_ERROR && !quiet)
             splash(HZ, ID2P(LANG_PLUGIN_ERROR));
     }
-    else if (!shell)
+    else if (!quiet)
         splash(HZ, ID2P(LANG_PLUGIN_CANT_OPEN));
 
 #ifdef HAVE_PODLINK_PLUGIN_TEST
@@ -1240,14 +1474,81 @@ static int rock_open_foreground(const char *path, const char *file, bool shell)
 int rock_run_from_shell(const char *path)
 {
     bool previous = action_set_menu_back(true);
-    int result = rock_open_foreground(path, NULL, true);
+    int result = rock_open_foreground(path, NULL, true, true, NULL);
     action_set_menu_back(previous);
     return result;
 }
 
-int rock_open_from_browser(const char *path, const char *file)
+#ifdef HAVE_HW_H264
+int rock_probe_video(const char *path, int *decode_result)
 {
-    int result = rock_open_foreground(path, file, false);
+    struct rock_video_request request = {
+        .path = path, .probe = true, .result = -1,
+        .probe_limit = decode_result ? 0 : 8,
+    };
+    int status = rock_open_foreground(ROCK_VIDEO_MODULE, path, false, true,
+                                     &request);
+    if (decode_result)
+        *decode_result = request.result;
+    return status;
+}
+#endif
+
+static size_t rock_video_chapters(const char *path, uint32_t *offsets)
+{
+    int handle = core_alloc(sizeof(struct cuesheet));
+    if (handle <= 0)
+        return 0;
+    struct cuesheet *cue = core_get_data_pinned(handle);
+    int count = read_mp4_chapters(path, cue);
+    for (int i = 0; i < count; i++)
+        offsets[i] = cue->tracks[i].offset;
+    core_unpin(handle);
+    core_free(handle);
+    return count >= MIN_CHAPTERS ? count : 0;
+}
+
+int rock_open_video(const char *path, const char *title, bool has_previous)
+{
+    uint32_t chapters[MAX_TRACKS];
+    if (audio_status())
+        audio_stop();
+    bool themed = rock_video_themed_controls();
+    struct rock_video_request request = {
+        .path = path,
+        .title = title,
+        .battery_level = battery_level,
+        .chapters = chapters,
+        .chapter_count = rock_video_chapters(path, chapters),
+        .has_previous = has_previous,
+        .result = ROCK_VIDEO_FAILED,
+        .themed_controls = themed,
+        .accent = ui_theme_rgb565(UI_COLOR_WPS_ACCENT),
+        .resume_menu = themed ? rock_video_resume_menu : NULL,
+        .control_centre = rock_video_control_centre,
+        .picture_mode = rock_video_picture_mode,
+        .stock_osd = rock_video_stock_osd(),
+    };
+    int result = rock_open_foreground(ROCK_VIDEO_MODULE, path, false, false,
+                                      &request);
+    if (result == PLUGIN_USB_CONNECTED || result == PLUGIN_GOTO_ROOT)
+        return ROCK_VIDEO_USB;
+#ifdef HAVE_HW_H264
+    if (result == PLUGIN_ERROR && !usb_exclusive_storage())
+    {
+        int fd = rock_open(ROCK_VIDEO_LOG, O_WRONLY | O_CREAT | O_APPEND);
+        if (fd >= 0)
+        {
+            rock_fdprintf(fd, "%s stage=foreground-return code=%d\n", path, result);
+            rock_close(fd);
+        }
+    }
+#endif
+    return request.result;
+}
+
+static int rock_map_browser_result(int result)
+{
     if (result == PLUGIN_USB_CONNECTED || result == PLUGIN_GOTO_ROOT)
         return GO_TO_ROOT;
     if (result == PLUGIN_GOTO_WPS)
@@ -1255,4 +1556,19 @@ int rock_open_from_browser(const char *path, const char *file)
     if (result == PLUGIN_GOTO_FILEBROWSER)
         return GO_TO_FILEBROWSER;
     return GO_TO_PREVIOUS;
+}
+
+int rock_open_from_browser(const char *path, const char *file)
+{
+    return rock_map_browser_result(
+        rock_open_foreground(path, file, false, false, NULL));
+}
+
+int rock_open_from_browser_quiet(const char *path, const char *file,
+                                 bool *failed)
+{
+    int result = rock_open_foreground(path, file, false, true, NULL);
+    if (failed)
+        *failed = (result == PLUGIN_ERROR);
+    return rock_map_browser_result(result);
 }

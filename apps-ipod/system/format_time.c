@@ -22,6 +22,28 @@
 #include "speech/language.h"
 #include "format_time.h"
 
+void format_date_text(char *buf, size_t size, const char *pattern,
+                      const char *month_name, int month, int day, int year)
+{
+    if (!size)
+        return;
+    size_t used = 0;
+    buf[0] = '\0';
+    for (const char *f = pattern; *f && used < size; f++)
+    {
+        if (*f == 'M')
+            used += snprintf(buf + used, size - used, "%s", month_name);
+        else if (*f == 'N')
+            used += snprintf(buf + used, size - used, "%d", month);
+        else if (*f == 'D')
+            used += snprintf(buf + used, size - used, "%d", day);
+        else if (*f == 'Y')
+            used += snprintf(buf + used, size - used, "%d", year);
+        else
+            used += snprintf(buf + used, size - used, "%c", *f);
+    }
+}
+
 /*  time_split_units()
     split time values depending on base unit
     unit_idx: UNIT_HOUR, UNIT_MIN, UNIT_SEC, UNIT_MS
@@ -177,7 +199,7 @@ const char *format_time_auto(char *buffer, int buf_len, long value,
         if (!supress_unit)
         {
             strlcat(buffer, " ", buf_len);
-            strlcat(buffer, unit_strings_core[units[max_idx]], buf_len);
+            strlcat(buffer, ui_unit_string(units[max_idx]), buf_len);
         }
     }
     else /*RTL Languages*/
@@ -205,7 +227,7 @@ const char *format_time_auto(char *buffer, int buf_len, long value,
 
         if (!supress_unit)
         {
-            strmemccpy(buffer, unit_strings_core[units[max_idx]], buf_len);
+            strmemccpy(buffer, ui_unit_string(units[max_idx]), buf_len);
             left_offset += strlcat(buffer, " ", buf_len);
             strlcat(buffer, &timebuf[offsets[base_idx]], buf_len);
         }
@@ -323,4 +345,16 @@ const unsigned char * const unit_strings_core[] =
     [UNIT_MB]  = "MB",  [UNIT_KBIT]  = "kb/s",
     [UNIT_PM_TICK] = "units/10ms",
 };
+
+const char *ui_unit_string(int unit)
+{
+    switch (unit)
+    {
+        case UNIT_HOUR:    return str(LANG_UI_UNIT_HOUR);
+        case UNIT_PER_SEC: return str(LANG_UI_UNIT_PER_SEC);
+        case UNIT_MB:      return str(LANG_UI_UNIT_MB);
+        case UNIT_PM_TICK: return str(LANG_UI_UNIT_PM_TICK);
+        default:           return unit_strings_core[unit];
+    }
+}
 

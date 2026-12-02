@@ -80,6 +80,9 @@
 #include <limits.h>
 #include <ctype.h>
 #include "config.h"
+#ifndef DBTOOL
+#include "ui/motion_schedule.h"
+#endif
 #include "system/library_files.h"
 #include "database/libfile.h"
 #include "ata_idle_notify.h"
@@ -91,6 +94,9 @@
 #include "usb.h"
 #include "metadata.h"
 #include "tagcache.h"
+#ifndef DBTOOL
+#include "database/genius_mixes.h"
+#endif
 #include "database/path_key.h"
 #include "database/sound_index.h"
 #include "database/unreadable.h"
@@ -806,12 +812,30 @@ static bool update_master_header(void)
     return true;
 }
 
+#ifndef DBTOOL
+static unsigned tagcache_thread_id;
+static bool check_event_queue(void);
+
+static void tagcache_pause_for_motion(void)
+{
+    /* A commit can hold the read gate while other threads need the database.
+     * Let it drain, and always let storage handover and stop events through. */
+    while (!read_lock && !write_lock && ui_motion_active() &&
+           !check_event_queue())
+        sleep(1);
+}
+#endif
+
 static bool do_timed_yield(void)
 {
     /* Sorting can lock up for quite a while, so yield occasionally */
     static long wakeup_tick = 0;
     if (TIME_AFTER(current_tick, wakeup_tick))
     {
+#ifndef DBTOOL
+        if (tc_stat.scanning && thread_self() == tagcache_thread_id)
+            tagcache_pause_for_motion();
+#endif
         yield();
         wakeup_tick = current_tick + (HZ/25);
         return true;
@@ -2664,53 +2688,10 @@ static void shown_title(struct tagcache_search *tcs, char *buf)
     tcs->result_len = len + 1;
 }
 
-static bool get_next(struct tagcache_search *tcs, bool is_numeric, char *buf, long bufsz)
+static bool read_search_result(struct tagcache_search *tcs, bool is_numeric,
+                               char *buf, long bufsz)
 {
     struct tagfile_entry entry;
-
-    if (tcs->idxfd[tcs->type] < 0 && !is_numeric
-        && !tcs->ramsearch
-        )
-        return false;
-
-    /* Relative fetch. */
-    if (tcs->filter_count > 0 || tcs->clause_count > 0 || is_numeric
-        || tcs->id_list
-        /* RAM holds no filenames: the index walk reads them from disk and
-         * skips deleted entries */
-        || (tcs->ramsearch && tcs->type == tag_filename)
-        )
-    {
-        struct tagcache_seeklist_entry *seeklist;
-
-        /* Check for end of list. */
-        if (tcs->list_position == tcs->seek_list_count)
-        {
-            tcs->list_position = 0;
-
-            /* Try to fetch more. */
-            if (!build_lookup_list(tcs))
-            {
-                tcs->valid = false;
-                return false;
-            }
-        }
-
-        seeklist = &tcs->seeklist[tcs->list_position];
-        tcs->position = seeklist->seek;
-        tcs->idx_id = seeklist->idx_id;
-        tcs->list_position++;
-    }
-    else
-    {
-        if (tcs->entry_count == 0)
-        {
-            tcs->valid = false;
-            return false;
-        }
-
-        tcs->entry_count--;
-    }
 
     tcs->result_seek = tcs->position;
 
@@ -2795,6 +2776,68 @@ static bool get_next(struct tagcache_search *tcs, bool is_numeric, char *buf, lo
     return true;
 }
 
+static bool get_next(struct tagcache_search *tcs, bool is_numeric, char *buf, long bufsz)
+{
+    if (tcs->idxfd[tcs->type] < 0 && !is_numeric && !tcs->ramsearch)
+        return false;
+
+    /* RAM holds no filenames: the index walk reads them from disk and
+     * skips deleted entries. */
+    if (tcs->filter_count > 0 || tcs->clause_count > 0 || is_numeric
+        || tcs->id_list || (tcs->ramsearch && tcs->type == tag_filename))
+    {
+        if (tcs->list_position == tcs->seek_list_count)
+        {
+            tcs->list_position = 0;
+            if (!build_lookup_list(tcs))
+            {
+                tcs->valid = false;
+                return false;
+            }
+        }
+
+        const struct tagcache_seeklist_entry *entry =
+            &tcs->seeklist[tcs->list_position++];
+        tcs->position = entry->seek;
+        tcs->idx_id = entry->idx_id;
+    }
+    else
+    {
+        if (tcs->entry_count == 0)
+        {
+            tcs->valid = false;
+            return false;
+        }
+        tcs->entry_count--;
+    }
+
+    return read_search_result(tcs, is_numeric, buf, bufsz);
+}
+
+void tagcache_search_rewind(struct tagcache_search *tcs, int entry_count)
+{
+    tcs->position = sizeof(struct tagcache_header);
+    tcs->entry_count = entry_count;
+    tcs->seek_pos = 0;
+    tcs->list_position = tcs->seek_list_count = 0;
+    tcs->valid = !tcs->failed;
+    if (tcs->unique_list)
+        tagcache_search_set_uniqbuf(tcs, tcs->unique_list,
+                tcs->unique_list_capacity * sizeof(*tcs->unique_list));
+}
+
+bool tagcache_get_at_seek(struct tagcache_search *tcs, int32_t seek,
+                          char *buf, long size)
+{
+    if (!tcs->initialized || tcs->failed)
+        return false;
+    tcs->position = seek;
+    if (tagcache_is_usable() && read_search_result(tcs, false, buf, size))
+        return true;
+    tcs->failed = true;
+    return false;
+}
+
 bool tagcache_get_next(struct tagcache_search *tcs, char *buf, long size)
 {
     if (tcs->valid && tagcache_is_usable())
@@ -2814,6 +2857,12 @@ bool tagcache_get_next(struct tagcache_search *tcs, char *buf, long size)
 #endif
 
     return false;
+}
+
+int tagcache_match_index(const struct tagcache_search *tcs)
+{
+    return tcs->list_position > 0 ?
+           tcs->seeklist[tcs->list_position - 1].idx_id : tcs->idx_id;
 }
 
 bool tagcache_retrieve(struct tagcache_search *tcs, int idxid,
@@ -6575,10 +6624,25 @@ static bool check_dir(const char *dirname, int add_files, int depth)
     if (ignore != unignore)
         add_files = unignore;
 
+#ifndef DBTOOL
+    long last_yield = current_tick;
+#endif
     /* Recursively scan the dir. A full disk ends it: the walk is discarded
      * anyway, so parsing the rest of the library would buy nothing. */
     while (!cache_write_failed && !check_event_queue())
     {
+#ifndef DBTOOL
+        /* A tree of unchanged or unsupported files skips the metadata
+         * reader's yields. Release the CPU between directory entries. */
+        if (current_tick != last_yield)
+        {
+            tagcache_pause_for_motion();
+            yield();
+            last_yield = current_tick;
+            if (check_event_queue())
+                break;
+        }
+#endif
         /* A read error ends the folder as its end does, but sets errno */
         errno = 0;
         struct dirent *entry = readdir(dir);
@@ -6736,6 +6800,10 @@ void do_tagcache_build(const char *path[])
     unreadable_begin();
     debug_log(DEBUG_LOG_TASKS, "database: walk started");
     walk_started = current_tick;
+#ifdef PODBOX_MOTION_PROBE
+    extern void sim_motion_work_started(const char *task);
+    sim_motion_work_started("database");
+#endif
 
     ret = true;
 
@@ -7275,6 +7343,9 @@ static void tagcache_thread(void)
                 break;
 
             case Q_REBUILD:
+#ifndef DBTOOL
+                tagcache_pause_for_motion();
+#endif
                 /* The master is the only copy of the figures; a save that
                  * could not write keeps it. Splashed from this thread, as
                  * playlist.c reports its control-file errors. */
@@ -7301,9 +7372,15 @@ static void tagcache_thread(void)
                  * check_deleted_files() with it: a rebuild regenerates the
                  * whole database from the disk, so nothing is stale. */
                 load_ramcache();
+#ifndef DBTOOL
+                genius_mixes_database_changed();
+#endif
                 break;
 
             case Q_UPDATE:
+#ifndef DBTOOL
+                tagcache_pause_for_motion();
+#endif
                 /* Deletions first: a moved file keeps its play counts only
                  * if its old entry is already deleted when the commit adds
                  * it again. The walk does that itself where it can. */
@@ -7311,6 +7388,9 @@ static void tagcache_thread(void)
                     check_deleted_files();
                 tagcache_build();
                 load_ramcache();
+#ifndef DBTOOL
+                genius_mixes_database_changed();
+#endif
                 break ;
 
             case Q_START_SCAN:
@@ -7377,12 +7457,22 @@ static void tagcache_thread(void)
 
                 if (do_update)
                 {
+#ifndef DBTOOL
+                    /* The foreground may already be waiting for the RAM
+                     * tables above. Only defer the optional directory walk. */
+                    if (ui_motion_active())
+                        break;
+#endif
                     /* Before the build, as in Q_UPDATE: the walk deletes what
                      * it does not find, where it can, and the storage check
                      * is only the fallback. */
                     if (!walk_checks_deletions())
                         check_deleted_files();
                     tagcache_build();
+#ifndef DBTOOL
+                    if (asked_to_scan || tc_stat.scan_removed)
+                        genius_mixes_database_changed();
+#endif
                 }
 
                 logf("tagcache check done");
@@ -7637,6 +7727,9 @@ void tagcache_init(void)
     mutex_init(&command_queue_mutex);
     sound_index_genre_of = genre_by_key;
     queue_init(&tagcache_queue, true);
+#ifndef DBTOOL
+    tagcache_thread_id =
+#endif
     create_thread(tagcache_thread, tagcache_stack,
                   sizeof(tagcache_stack), 0, tagcache_thread_name
                   IF_PRIO(, PRIORITY_BACKGROUND)

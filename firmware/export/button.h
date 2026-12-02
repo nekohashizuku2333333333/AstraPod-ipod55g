@@ -41,6 +41,10 @@ int button_read_device(void);
 #ifdef HAS_BUTTON_HOLD
 bool button_hold(void);
 #endif
+#if defined(IPOD_6G) && defined(HAVE_USB_PODLINK)
+bool button_virtual_hold(void);
+void button_set_virtual_hold(bool enabled);
+#endif
 #ifdef HAS_REMOTE_BUTTON_HOLD
 bool remote_button_hold(void);
 #endif
@@ -49,6 +53,9 @@ void button_init (void) INIT_ATTR;
 void button_close(void);
 
 int button_status(void);
+/* The tick at which the buttons button_status() reports were first read
+ * down, before any chord window delays their event. */
+long button_down_tick(void);
 #ifdef HAVE_BUTTON_DATA
 int button_status_wdata(int *pdata);
 #endif
@@ -104,6 +111,13 @@ int wheel_status(void);
 void wheel_send_events(bool send);
 #endif
 
+#if defined(IPOD_6G) && (CONFIG_PLATFORM & PLATFORM_NATIVE) && !defined(BOOTLOADER)
+#define HAVE_WHEEL_DETENT_MODE
+void wheel_set_detent_mode(bool enabled);
+#else
+static inline void wheel_set_detent_mode(bool enabled) { (void)enabled; }
+#endif
+
 #ifdef HAVE_WHEEL_ACCELERATION
 int button_apply_acceleration(const unsigned int data);
 #endif
@@ -150,6 +164,8 @@ void mikey_set_track_skip(bool enable);
  * there. Answers from boot, unlike mikey_present(), which cannot latch
  * until something occupies the jack. */
 bool mikey_supported(void);
+/* Whether the jack holds a microphone: a headset, not a plain plug. */
+bool mikey_mic_present(void);
 
 /* The register scope behind Debug > Mikey remote. While it is on, the polling
  * thread reads every register each poll instead of just reg0, reg4 and reg5,

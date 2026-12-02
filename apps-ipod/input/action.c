@@ -35,6 +35,7 @@
 #include <stdlib.h>
 
 #include "config.h"
+#include "ui/perf.h"
 #include "plugins/rock_compat.h"
 #include "plugins/rock_keymap_format.h"
 #include "lang.h"
@@ -43,11 +44,84 @@
 
 #include "system/appevents.h"
 #include "button.h"
+#include "kernel.h"
+#include "system/activity.h"
 #include "button_chord.h"
 #include "action.h"
-#include "ui/scene.h"
-#ifdef HAVE_WHEEL_WPS_CHORD
 #include "input/agents_shortcut.h"
+#include "ui/scene.h"
+#include "ui/native_theme_runtime.h"
+#include "screens/playback/wps.h"
+
+static int wheel_transport_pressed;
+static bool page_owns_play;
+void action_set_page_play(bool page_play)
+{
+    page_owns_play = page_play;
+}
+
+static int wheel_transport_keys(int button)
+{
+    const int transport = BUTTON_LEFT | BUTTON_RIGHT |
+                          (page_owns_play ? 0 : BUTTON_PLAY);
+    if (!(button & transport) ||
+        (button & (SYS_EVENT | BUTTON_MULTIMEDIA | BUTTON_REDRAW | BUTTON_REMOTE)))
+        return BUTTON_NONE;
+
+    return button & BUTTON_MAIN;
+}
+
+/* Claim physical transport keys after the Now Playing chord. */
+static bool wheel_transport(int button)
+{
+    static bool repeated;
+    int keys = wheel_transport_keys(button);
+    if (keys == BUTTON_NONE)
+        return false;
+    if (keys != BUTTON_LEFT && keys != BUTTON_RIGHT && keys != BUTTON_PLAY)
+    {
+        if (repeated &&
+            (wheel_transport_pressed & (BUTTON_LEFT | BUTTON_RIGHT)))
+            wps_wheel_transport(ACTION_WPS_STOPSEEK);
+        wheel_transport_pressed = BUTTON_NONE;
+        return true;
+    }
+
+    if (button & BUTTON_REL)
+    {
+        if (keys == wheel_transport_pressed)
+        {
+            if (keys == BUTTON_PLAY)
+            {
+                if (!repeated)
+                    wps_wheel_transport(ACTION_WPS_PLAY);
+            }
+            else
+                wps_wheel_transport(repeated ? ACTION_WPS_STOPSEEK :
+                        keys == BUTTON_LEFT ? ACTION_WPS_SKIPPREV :
+                                             ACTION_WPS_SKIPNEXT);
+            wheel_transport_pressed = BUTTON_NONE;
+        }
+    }
+    else if (button & BUTTON_REPEAT)
+    {
+        if (keys == wheel_transport_pressed)
+        {
+            repeated = true;
+            if (keys != BUTTON_PLAY)
+                wps_wheel_transport(keys == BUTTON_LEFT ? ACTION_WPS_SEEKBACK :
+                                                          ACTION_WPS_SEEKFWD);
+        }
+    }
+    else
+    {
+        wheel_transport_pressed = keys;
+        repeated = false;
+    }
+    return true;
+}
+#ifdef HAVE_WHEEL_WPS_CHORD
+#include "screens/system/agents_screen.h"
 #include "system/activity.h"
 #include "thread.h"
 #include "kernel.h"
@@ -65,6 +139,7 @@ void agents_shortcut_commit_select(void)
 #include "screens/playback/cider.h"
 #include "screens/playback/handoff.h"
 #include "system/podlink_time.h"
+#include "screens/system/agents_background.h"
 #include "input/remote_menu.h"
 #include "root_menu.h"
 #ifdef IPOD_ACCESSORY_PROTOCOL
@@ -72,6 +147,18 @@ void agents_shortcut_commit_select(void)
 #include "iap/remote_capture.h"
 #endif
 static struct agents_cover_chord_state cover_chord;
+
+static int wheel_cover_button(int button, bool transport, bool *fire)
+{
+    /* Keep transport combinations out of the Cover Flow chord. */
+    if (transport && wheel_transport_keys(button))
+    {
+        *fire = false;
+        return button;
+    }
+    return agents_cover_chord_button(&cover_chord, button, button_status(),
+                                    true, fire);
+}
 #ifdef IPOD_ACCESSORY_PROTOCOL
 static long raw_remote_filter(long button);
 static int raw_ui_timeout(int timeout);
@@ -84,23 +171,33 @@ static long raw_ui_cancel(void)
     return BUTTON_MENU | (release ? 0 : BUTTON_REL);
 }
 
-/* The existing Agents gesture remains in the action path with a live host.
- * With no host, raw viewers can request the same WPS transition. */
+/* Switch between the playback and Agents screens even without a host. */
 static int wheel_shortcut_button(int button, bool talking, bool raw, int *action)
 {
     *action = ACTION_NONE;
-    bool connected = false;
+    enum current_activity activity = get_current_activity();
+    bool fruit_playback = ui_wheel_navigation() && activity != ACTIVITY_ARCADE &&
+                          activity != ACTIVITY_SPIKE &&
+                          activity != ACTIVITY_MUSICQUIZ;
+    if (fruit_playback && activity == ACTIVITY_USBSCREEN && !shortcut.latched)
+        return button;
+    bool switch_agents = false;
 #ifdef HAVE_USB_PODLINK
-    connected = podlink_host_connected();
+    switch_agents = activity == ACTIVITY_AGENTS ||
+                    activity == ACTIVITY_WPS || activity == ACTIVITY_LYRICS ||
+                    (!fruit_playback && podlink_host_connected());
 #endif
-    if (raw && connected && !shortcut.latched && !shortcut.ignored)
+    if (raw && switch_agents && !shortcut.latched && !shortcut.ignored)
         return button;
     bool fire;
     button = agents_shortcut_button(&shortcut, button, button_status(),
-                                    connected && talking, &fire);
+                                    switch_agents && talking, &fire);
+    /* PLAY may have reached transport before SELECT joined the chord. */
+    if (shortcut.latched && wheel_transport_pressed == BUTTON_PLAY)
+        wheel_transport_pressed = BUTTON_NONE;
     if (fire)
     {
-        if (connected)
+        if (switch_agents)
             *action = ACTION_AGENTS_SWITCH;
         else
         {
@@ -151,7 +248,7 @@ static long raw_ui_filter(long button)
 #endif
     if (button & SYS_EVENT) return button;
     bool fire;
-    button = agents_cover_chord_button(&cover_chord, button, button_status(), true, &fire);
+    button = wheel_cover_button(button, false, &fire);
     if (fire && agents_nav_pending() == AGENTS_NAV_NONE)
     {
         agents_nav_request(agents_cover_toggle_target(), false);
@@ -217,6 +314,7 @@ static struct agents_remote_state remote;
 #include "ui/statusbar.h"
 #include "usb.h"
 #include "widgets/dialog.h"
+#include "screens/extras/extras_alarm_ring.h"
 #include "widgets/usb_confirm.h"
 
 
@@ -239,6 +337,8 @@ typedef struct
     const struct button_mapping   *items;
     const struct button_mapping* (*get_context_map)(int);
     bool                           is_prebutton;
+    bool                           fruit_nav;
+    bool                           native_play;
 } action_cur_t;
 
 /* act_last holds action state between get_action() calls */
@@ -292,6 +392,13 @@ void rock_action_reset(void)
 {
     rock_action_last = (action_last_t){ .button = BUTTON_REL,
                                       .context = CONTEXT_STD };
+}
+
+void rock_action_handoff_wait_for_release(void)
+{
+    /* The native context must finish the keypress begun by the raw plugin. */
+    action_last.button = rock_action_last.button;
+    action_wait_for_release_preserve_queue();
 }
 #endif
 
@@ -444,6 +551,16 @@ static void action_handle_backlight(bool backlight, bool ignore_next)
 }
 
 
+static long action_wait_button(int timeout)
+{
+    if (!ui_perf_enabled())
+        return button_get_w_tmo(timeout);
+    uint32_t start = USEC_TIMER;
+    long button = button_get_w_tmo(timeout);
+    ui_perf_note_button_wait((uint32_t)USEC_TIMER - start);
+    return button;
+}
+
 /******************************************************************
 * action_poll_button filters button presses for get_action_worker;
 * if button_get_w_tmo returns...
@@ -455,9 +572,12 @@ static void action_handle_backlight(bool backlight, bool ignore_next)
 #if defined(IPOD_ACCESSORY_PROTOCOL) && defined(HAVE_USB_PODLINK)
 static int remote_context(int context)
 {
-    if (context == CONTEXT_AGENTS) return REMOTE_AGENTS;
+    if (context == CONTEXT_AGENTS)
+        return agents_fruit_nav() ? REMOTE_AGENTS_FRUIT : REMOTE_AGENTS;
     if (context == CONTEXT_WPS) return REMOTE_WPS;
     if (context == CONTEXT_QUICKSCREEN) return REMOTE_QUICKSCREEN;
+    if (context == (CONTEXT_PLUGIN | CONTEXT_PHOTO_VIEW))
+        return REMOTE_NATIVE;
     if (get_current_activity() == ACTIVITY_ALBUMCOVERS) return REMOTE_COVERS;
     if (agents_nav_has(AGENTS_NAV_TRACKS) &&
         get_current_activity() == ACTIVITY_DATABASEBROWSER) return REMOTE_ALBUM_LIST;
@@ -484,7 +604,7 @@ static int remote_poll(int timeout, int context)
     if (remote_input_active)
     {
         remote = (struct agents_remote_state){0};
-        return button_get_w_tmo(timeout);
+        return action_wait_button(timeout);
     }
     if (remote.queued) return BUTTON_NONE;
     if (agents_remote_pending(&remote) && (timeout < 0 || timeout > HZ / 10))
@@ -496,11 +616,11 @@ static int remote_poll(int timeout, int context)
                    REMOTE_TAP_WINDOW_TICKS - age + 1;
         if (timeout < 0 || timeout > left) timeout = left;
     }
-    int button = button_get_w_tmo(TIMEOUT_NOBLOCK);
+    int button = action_wait_button(TIMEOUT_NOBLOCK);
     if (button == BUTTON_NONE)
         button = iap_agents_volume_take();
     if (button == BUTTON_NONE && timeout != TIMEOUT_NOBLOCK)
-        button = button_get_w_tmo(timeout);
+        button = action_wait_button(timeout);
     if (button == BUTTON_NONE)
         button = iap_agents_volume_take();
     return button;
@@ -518,13 +638,13 @@ int agents_shortcut_get_button(int timeout)
     int context = remote_context(activity == ACTIVITY_AGENTS ? CONTEXT_AGENTS : CONTEXT_STD);
     int button = remote_poll(timeout, context);
 #else
-    int button = button_get_w_tmo(timeout);
+    int button = action_wait_button(timeout);
 #endif
     ui_polling = false;
     podlink_time_sync();
+    agents_background_play_tone();
     bool fire;
-    button = agents_cover_chord_button(&cover_chord, button, button_status(),
-        true, &fire);
+    button = wheel_cover_button(button, false, &fire);
     if (fire || button == REMOTE_COVERS_BUTTON)
     {
         agents_nav_request(agents_cover_toggle_target(), !fire);
@@ -595,7 +715,7 @@ static inline bool action_poll_button(action_last_t *last, action_cur_t *cur)
 #ifdef ASTRAPOD_ROCK_COMPAT
     if (last == &rock_action_last)
     {
-        *button = button_get_w_tmo(cur->timeout);
+        *button = action_wait_button(cur->timeout);
         goto classify_button;
     }
 #endif
@@ -623,15 +743,18 @@ static inline bool action_poll_button(action_last_t *last, action_cur_t *cur)
         return true;
     }
 #else
-    *button = button_get_w_tmo(cur->timeout);
+    *button = action_wait_button(cur->timeout);
 #endif
 #ifdef HAVE_WHEEL_WPS_CHORD
     ui_polling = false;
+#endif
+    bool transport = cur->fruit_nav && ui_wheel_navigation();
+#ifdef HAVE_WHEEL_WPS_CHORD
 #ifdef HAVE_USB_PODLINK
     podlink_time_sync();
+    agents_background_play_tone();
     bool fire;
-    *button = agents_cover_chord_button(&cover_chord, *button, button_status(),
-        true, &fire);
+    *button = wheel_cover_button(*button, transport, &fire);
     if (fire)
     {
         last->button = BUTTON_REL;
@@ -663,10 +786,19 @@ static inline bool action_poll_button(action_last_t *last, action_cur_t *cur)
     }
 #endif
 
+    if (transport && wheel_transport(*button))
+    {
+        cur->action = ACTION_NONE;
+        return true;
+    }
+
 #if defined(IPOD_ACCESSORY_PROTOCOL) && defined(HAVE_USB_PODLINK)
+    int physical_button = *button;
     if (!remote_input_active)
         *button = agents_remote_button(&remote, context, *button,
                                         button_status(), current_tick);
+    /* The dock can synthesize native Play events for its own shortcuts. */
+    cur->native_play = *button == physical_button;
     if (*button == REMOTE_LYRICS_BUTTON)
     {
         /* The gesture consumes the physical release across both views. */
@@ -1071,7 +1203,18 @@ static inline int update_action_last(action_last_t *last, action_cur_t *cur)
     }
 
     last->action = action;
-    last->button = cur->button;
+#if defined(BUTTON_SCROLL_FWD) && defined(BUTTON_SCROLL_BACK)
+    /* A click can move the touch sensor before the switch is released. */
+    int context = cur->context & ~CONTEXT_REMOTE;
+    int button = cur->button & ~BUTTON_REPEAT;
+    bool photo_scroll = (context == (CONTEXT_PLUGIN | CONTEXT_PHOTO_GRID) ||
+                         context == (CONTEXT_PLUGIN | CONTEXT_PHOTO_VIEW)) &&
+                        (button == BUTTON_SCROLL_FWD ||
+                         button == BUTTON_SCROLL_BACK);
+    int previous = last->button & ~BUTTON_REPEAT;
+    if (!photo_scroll || (previous != BUTTON_SELECT && previous != BUTTON_MENU))
+#endif
+        last->button = cur->button;
 #ifdef BUTTON_REMOTE
     last->data   = cur->button & BUTTON_REMOTE ? 0 : button_get_data();
 #else
@@ -1098,8 +1241,10 @@ static void init_act_cur(action_cur_t *cur,
 {
     cur->action              = ACTION_UNKNOWN;
     cur->button              = BUTTON_NONE;
-    cur->context             = context;
+    cur->context             = context & ~CONTEXT_FRUIT_NAV;
+    cur->fruit_nav           = (context & CONTEXT_FRUIT_NAV) != 0;
     cur->is_prebutton        = false;
+    cur->native_play         = true;
     cur->items               = NULL;
 #ifdef HAVE_USB_PODLINK
     if (handoff_pending() && (timeout < 0 || timeout > HZ / 10))
@@ -1191,14 +1336,62 @@ static inline int do_backlight(action_last_t *last, action_cur_t *cur, int actio
 *                   TIMEOUT_BLOCK   to wait for a button press
 *                   Any number >0   to wait that many ticks for a press
 */
+static enum current_activity wps_play_origin;
+
+/* The player takes about 0.15 s from the Lyrics action to the page's first
+ * moving frame, so the hold opens it that much early and it moves at one
+ * second. Play's repeats then deliver it at 0.89 s. */
+#define WPS_LYRICS_HOLD (HZ - 15 * HZ / 100)
+
+static int wps_play_action(int button, enum current_activity activity)
+{
+    static long down_at;
+
+    if (button == BUTTON_PLAY)
+    {
+        /* The press time, not this event's: a busy page reads it late. */
+        down_at = button_down_tick();
+        wps_play_origin = activity;
+        return ACTION_NONE;
+    }
+    bool pressed = wps_play_origin == activity;
+    unsigned long held = (unsigned long)current_tick - down_at;
+    if (button == (BUTTON_PLAY | BUTTON_REPEAT))
+    {
+        /* Lyrics opens while Play is still held; the release that follows
+         * is then ignored. */
+        if (!pressed || held < WPS_LYRICS_HOLD)
+            return ACTION_NONE;
+        wps_play_origin = ACTIVITY_UNKNOWN;
+        return ACTION_WPS_LYRICS;
+    }
+    wps_play_origin = ACTIVITY_UNKNOWN;
+    if (!pressed)
+        return ACTION_NONE;
+    /* A release past the hold whose repeat has not arrived is still one. */
+    return held < WPS_LYRICS_HOLD ? ACTION_WPS_PLAY : ACTION_WPS_LYRICS;
+}
+
 static int get_action_worker(action_last_t *last, action_cur_t *cur)
 {
     send_event(GUI_EVENT_ACTIONUPDATE, NULL);
     cur->timeout = sb_motion_timeout(cur->timeout);
 
+    enum current_activity activity = get_current_activity();
+    bool playback = last == &action_last && cur->context == CONTEXT_WPS &&
+        (activity == ACTIVITY_WPS || activity == ACTIVITY_LYRICS);
+    if (!playback)
+        wps_play_origin = ACTIVITY_UNKNOWN;
+
     /*if button = none/special; returns immediately*/
     if (action_poll_button(last, cur))
     {
+        if (cur->button == SYS_POWEROFF
+#ifdef HAVE_WHEEL_WPS_CHORD
+            || shortcut.latched
+#endif
+           )
+            wps_play_origin = ACTIVITY_UNKNOWN;
         return cur->action != ACTION_UNKNOWN ? cur->action : cur->button;
     }
 
@@ -1212,7 +1405,16 @@ static int get_action_worker(action_last_t *last, action_cur_t *cur)
 
     button_flip_horizontally(cur->context, &cur->button);
 
-    action_code_lookup(last, cur);
+    if (playback && cur->native_play &&
+                    (cur->button == BUTTON_PLAY ||
+                     cur->button == (BUTTON_PLAY | BUTTON_REPEAT) ||
+                     cur->button == (BUTTON_PLAY | BUTTON_REL)))
+    {
+        cur->is_prebutton = cur->button == BUTTON_PLAY;
+        cur->action = wps_play_action(cur->button, activity);
+    }
+    else
+        action_code_lookup(last, cur);
 
     do_softlock(last, cur);
 
@@ -1320,6 +1522,8 @@ static int route_screen_shortcut(int action, int context)
                   action == ACTION_AGENTS_REMOTE_COVERS;
     bool agents = action == ACTION_AGENTS_SWITCH ||
                   action == ACTION_AGENTS_REMOTE_SWITCH;
+    if (agents && context != CONTEXT_AGENTS && !agents_nav_has(AGENTS_NAV_AGENTS))
+        agents_screen_shortcut_entry();
     if ((!covers && !agents && action != ACTION_REMOTE_WPS) ||
         shortcut_screen_context(context)) return action;
 #ifdef IPOD_ACCESSORY_PROTOCOL
@@ -1345,7 +1549,7 @@ static int route_screen_shortcut(int action, int context)
 
 static void scene_takeover(int action)
 {
-    bool system_takeover = action == SYS_USB_CONFIRM || action == SYS_USB_CONNECTED ||
+    bool system_takeover = action == SYS_USB_CONNECTED ||
         action == SYS_USB_DISCONNECTED || action == SYS_ACCESSORY_CONNECTED ||
         action == SYS_HOTSWAP_INSERTED || action == SYS_HOTSWAP_EXTRACTED ||
         action == SYS_POWEROFF || action == SYS_REBOOT;
@@ -1393,8 +1597,21 @@ static int get_rock_action(int context, int timeout,
 }
 #endif
 
+static int get_action_measured(action_cur_t *current)
+{
+    if (!ui_perf_enabled())
+        return get_action_worker(&action_last, current);
+
+    uint32_t start = USEC_TIMER;
+    int timeout = current->timeout;
+    int action = get_action_worker(&action_last, current);
+    ui_perf_note_action_wait((uint32_t)USEC_TIMER - start, timeout);
+    return action;
+}
+
 int get_action(int context, int timeout)
 {
+    wheel_set_detent_mode(false);
 #ifdef ASTRAPOD_ROCK_COMPAT
     if (rock_ui_raw())
         return get_rock_action(context, timeout, NULL);
@@ -1403,26 +1620,28 @@ int get_action(int context, int timeout)
     podlink_time_sync();
 #endif
 #ifdef HAVE_WHEEL_WPS_CHORD
-    if (agents_nav_pending() != AGENTS_NAV_NONE && !shortcut_screen_context(context))
+    if (agents_nav_pending() != AGENTS_NAV_NONE && !shortcut_screen_context(
+            context & ~CONTEXT_FRUIT_NAV))
         return ACTION_STD_CANCEL;
+#endif
+    if (extras_alarm_ring_poll(&timeout))
+        return ACTION_REDRAW;
+#ifdef HAVE_USB_CONFIRM
+    if (gui_usb_confirm_run_deferred())
+        return ACTION_REDRAW;
 #endif
     action_cur_t current;
     init_act_cur(&current, context, ui_scene_poll(timeout), NULL);
 
-    int action = get_action_worker(&action_last, &current);
-
+    int action = get_action_measured(&current);
 
     action = do_backlight(&action_last, &current, action);
-    scene_takeover(action);
-
 #ifdef HAVE_USB_CONFIRM
     if (action == SYS_USB_CONFIRM)
-    {
-        gui_usb_confirm_run(button_get_data());
-        return ACTION_REDRAW;
-    }
+        return gui_usb_confirm_run(button_get_data()) ? ACTION_REDRAW : ACTION_NONE;
 #endif
-    action = route_screen_shortcut(step_handoff(action), context);
+    scene_takeover(action);
+    action = route_screen_shortcut(step_handoff(action), current.context);
     return menu_back_action(action);
 }
 
@@ -1474,6 +1693,8 @@ int action_set_keymap_handle(int handle, int count)
 int get_custom_action(int context,int timeout,
                       const struct button_mapping* (*get_context_map)(int))
 {
+    wheel_set_detent_mode((context & CONTEXT_WHEEL_DETENTS) != 0);
+    context &= ~CONTEXT_WHEEL_DETENTS;
 #ifdef ASTRAPOD_ROCK_COMPAT
     if (rock_ui_raw())
         return get_rock_action(context, timeout, get_context_map);
@@ -1482,25 +1703,26 @@ int get_custom_action(int context,int timeout,
     podlink_time_sync();
 #endif
 #ifdef HAVE_WHEEL_WPS_CHORD
-    if (agents_nav_pending() != AGENTS_NAV_NONE && !shortcut_screen_context(context))
+    if (agents_nav_pending() != AGENTS_NAV_NONE && !shortcut_screen_context(
+            context & ~CONTEXT_FRUIT_NAV))
         return ACTION_STD_CANCEL;
+#endif
+#ifdef HAVE_USB_CONFIRM
+    if (gui_usb_confirm_run_deferred())
+        return ACTION_REDRAW;
 #endif
     action_cur_t current;
     init_act_cur(&current, context, ui_scene_poll(timeout), get_context_map);
 
-    int action = get_action_worker(&action_last, &current);
+    int action = get_action_measured(&current);
 
     action = do_backlight(&action_last, &current, action);
-    scene_takeover(action);
-
 #ifdef HAVE_USB_CONFIRM
     if (action == SYS_USB_CONFIRM)
-    {
-        gui_usb_confirm_run(button_get_data());
-        return ACTION_REDRAW;
-    }
+        return gui_usb_confirm_run(button_get_data()) ? ACTION_REDRAW : ACTION_NONE;
 #endif
-    action = route_screen_shortcut(step_handoff(action), context);
+    scene_takeover(action);
+    action = route_screen_shortcut(step_handoff(action), current.context);
     return menu_back_action(action);
 }
 

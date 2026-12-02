@@ -17,13 +17,19 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "config.h"
+#ifdef PODBOX_MOTION_PROBE
+#include <stdlib.h>
+#endif
+#include "ui/motion_schedule.h"
 #include "kernel.h"
+#include "lang.h"
 #include "thread.h"
 #include "file.h"
 #include "usb.h"
 #include "panic.h"
 #include "database/tagcache.h"
 #include "system/debug_log.h"
+#include "battery_calibration.h"
 #include "bg_task.h"
 #include "font.h"
 #ifdef HAVE_PODBOX_FONT
@@ -55,7 +61,7 @@ static struct bg_task *bg_tasks[BG_MAX_TASKS];   /* kept in rank order */
 static int bg_tasks_count;
 
 /* .request-only tasks with a tick to take, in registration order. */
-#define BG_MAX_STEPS 2
+#define BG_MAX_STEPS 3
 static struct bg_task *bg_steps[BG_MAX_STEPS];
 static int bg_steps_count;
 
@@ -265,16 +271,16 @@ bool bg_task_should_stop(const struct bg_task *task)
 const char *bg_task_state(const struct bg_task *task)
 {
     if (task->running)
-        return "Running";
+        return str(LANG_BG_STATE_RUNNING);
     /* Stale and would start, but something it does not outrank is still in
      * the way -- another task's pass, or a database that is busy. */
     if (task->wants_run)
-        return "Waiting";
+        return str(LANG_BG_STATE_WAITING);
     if (task->failed)
-        return "Failed";
+        return str(LANG_BG_STATE_FAILED);
     if (task->retry_at != 0)
-        return "Backing off";
-    return "Idle";
+        return str(LANG_BG_STATE_BACKOFF);
+    return str(LANG_BG_STATE_IDLE);
 }
 
 /* ---------------------------------------------------------------------------
@@ -419,7 +425,7 @@ static void bg_task_tick(struct bg_task *task)
     task->running = false;
     debug_log(DEBUG_LOG_TASKS, "%s: pass %s after %ld s", task->name,
               result == BG_DONE ? "done" : result == BG_FAILED ? "FAILED"
-                                                             : "interrupted",
+              : result == BG_DEFERRED ? "deferred for motion" : "interrupted",
               (long)(current_tick - started) / HZ);
 
     if (result == BG_DONE)
@@ -440,6 +446,12 @@ static void bg_task_tick(struct bg_task *task)
         task->fails = 0;
         task->failed = true;
         task->failed_marks = covered;
+        return;
+    }
+
+    if (result == BG_DEFERRED)
+    {
+        task->retry_at = current_tick + MAX(1, HZ / 10);
         return;
     }
 
@@ -464,17 +476,38 @@ static void bg_task_tick(struct bg_task *task)
  * The thread
  * ------------------------------------------------------------------------ */
 
+#ifdef PODBOX_MOTION_PROBE
+#define BG_EVENT_PROBE_WAKE 0x1186
+void bg_task_probe_wake(void)
+{
+    queue_post(&bg_queue, BG_EVENT_PROBE_WAKE, 0);
+}
+#endif
+
 static void bg_thread(void)
 {
     struct queue_event ev;
     int i;
+    int timeout = BG_TICK_PERIOD;
+#ifdef PODBOX_MOTION_PROBE
+    unsigned quick_checks = 0;
+#endif
 
     while (1)
     {
-        queue_wait_w_tmo(&bg_queue, &ev, BG_TICK_PERIOD);
+        queue_wait_w_tmo(&bg_queue, &ev, timeout);
 
+#ifdef PODBOX_MOTION_PROBE
+        unsigned start = USEC_TIMER;
+#endif
         switch (ev.id)
         {
+#ifdef PODBOX_MOTION_PROBE
+            case BG_EVENT_PROBE_WAKE:
+                quick_checks = 2;
+                timeout = 1;
+                break;
+#endif
             case SYS_USB_CONNECTED:
                 usb_acknowledge(SYS_USB_CONNECTED_ACK, ev.data);
                 usb_wait_for_disconnect(&bg_queue);
@@ -500,10 +533,38 @@ static void bg_thread(void)
 #endif
 
             case SYS_TIMEOUT:
-                for (i = 0; i < bg_tasks_count; i++)
+                /* The queue still serves glyph requests and USB handover. */
+                if (ui_motion_active())
+                {
+                    timeout = MAX(1, HZ / 10);
+                    break;
+                }
+                timeout = BG_TICK_PERIOD;
+#ifdef PODBOX_MOTION_PROBE
+                if (quick_checks && --quick_checks)
+                    timeout = 1;
+#endif
+#if defined(IPOD_6G) && !defined(SIMULATOR)
+                battery_calibration_poll();
+#endif
+                for (i = 0; i < bg_tasks_count && !ui_motion_active(); i++)
+                {
+#ifdef PODBOX_MOTION_PROBE
+                    if (getenv("PODBOX_TRACE_LIST"))
+                        fprintf(stderr, "bg task tick=%ld %s\n", (long)current_tick, bg_tasks[i]->name);
+#endif
                     bg_task_tick(bg_tasks[i]);
-                for (i = 0; i < bg_steps_count; i++)
+                }
+                for (i = 0; i < bg_steps_count && !ui_motion_active(); i++)
+                {
+#ifdef PODBOX_MOTION_PROBE
+                    if (getenv("PODBOX_TRACE_LIST"))
+                        fprintf(stderr, "bg step tick=%ld %s\n", (long)current_tick, bg_steps[i]->name);
+#endif
                     bg_steps[i]->tick();
+                }
+                if (ui_motion_active())
+                    timeout = MAX(1, HZ / 10);
                 break;
 
             default:
@@ -512,10 +573,19 @@ static void bg_thread(void)
                 if (!(ev.id & SYS_EVENT))
                 {
                     struct bg_task *task = (struct bg_task *)ev.data;
+#ifdef PODBOX_MOTION_PROBE
+                    if (getenv("PODBOX_TRACE_LIST"))
+                        fprintf(stderr, "bg event tick=%ld %s %lx\n", (long)current_tick, task->name, ev.id);
+#endif
                     task->handle_event(&ev);
                 }
                 break;
         }
+#ifdef PODBOX_MOTION_PROBE
+        if ((unsigned)(USEC_TIMER - start) > 60000 && getenv("PODBOX_TRACE_LIST"))
+            fprintf(stderr, "bg event end tick=%ld id=%lx dur=%u\n", (long)current_tick,
+                    ev.id, (unsigned)(USEC_TIMER - start));
+#endif
     }
 }
 
@@ -545,10 +615,12 @@ void bg_task_start(void)
 #endif
 }
 
-void bg_task_post(struct bg_task *task, long id)
+bool bg_task_post(struct bg_task *task, long id)
 {
-    if (bg_thread_id)
-        queue_post(&bg_queue, id, (intptr_t)task);
+    if (!bg_thread_id)
+        return false;
+    queue_post(&bg_queue, id, (intptr_t)task);
+    return true;
 }
 
 bool bg_task_queued(const struct bg_task *task, long id)

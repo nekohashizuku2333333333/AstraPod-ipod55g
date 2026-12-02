@@ -9,6 +9,8 @@
  * volume while the player is a sound card.
  *
  * Themes do not get to draw this screen. See usb_screen_fix_viewports().
+ * The stock look (style.art) shows the stock firmware's screen instead, drawn
+ * as plainly (usb_stock.c).
  ****************************************************************************/
 
 #include <stdio.h>
@@ -24,6 +26,7 @@
 #include "led.h"
 #include "system/appevents.h"
 #include "usb_screen.h"
+#include "usb_stock.h"
 #include "draw/viewport.h"
 #include "ui/frame.h"   /* ui_inhibit_flush, ui_flush_dirty */
 #include "playlist/playlist.h"
@@ -38,13 +41,12 @@ static bool usb_hid;
 static int handle_usb_events(void)
 {
 
-    /* Don't return until we get SYS_USB_DISCONNECTED or SYS_TIMEOUT */
     while(1)
     {
         int button;
         if (usb_hid)
         {
-            button = get_hid_usb_action();
+            button = get_hid_usb_action(usb_stock_timeout(HZ/4));
 
             /* On mode change, we need to refresh the screen */
             if (button == ACTION_USB_HID_MODE_SWITCH_NEXT ||
@@ -55,7 +57,7 @@ static int handle_usb_events(void)
         }
         else
         {
-            button = button_get_w_tmo(HZ/2);
+            button = button_get_w_tmo(usb_stock_timeout(HZ/2));
             /* hid emits the event in get_action */
             send_event(GUI_EVENT_ACTIONUPDATE, NULL);
         }
@@ -67,7 +69,8 @@ static int handle_usb_events(void)
             case SYS_CHARGER_DISCONNECTED:
                 reset_runtime();
                 break;
-            case SYS_TIMEOUT:
+            case BUTTON_NONE:
+                usb_stock_tick();
                 break;
 #ifdef USB_ENABLE_AUDIO
             /* The player is the computer's sound card: the wheel sets the
@@ -149,6 +152,8 @@ static void usb_screens_draw(void)
     FOR_NB_SCREENS(i)
         screens[i].backlight_on();
 
+    if (usb_stock_draw())
+        return;
     splashf(0, "%s\n%s", str(LANG_USB_CONNECTED),
                          str(LANG_USB_EJECT_BEFORE_DISCONNECT));
 }
@@ -178,6 +183,7 @@ void gui_usb_screen_run(bool early_usb, intptr_t seqnum)
     /* Draw the message once here -- before the fonts are closed and before the
      * mass-storage handoff -- so its glyphs get cached while the fonts are
      * still open and the app still owns storage. */
+    usb_stock_open();
     usb_screens_draw();
 
     /* Then let the USB thread run. It is raised to PRIORITY_REALTIME the moment
@@ -199,6 +205,7 @@ void gui_usb_screen_run(bool early_usb, intptr_t seqnum)
     }
 
     usb_acknowledge(SYS_USB_CONNECTED_ACK, seqnum);
+    usb_stock_enter();
 
     while (1)
     {
@@ -242,6 +249,7 @@ void gui_usb_screen_run(bool early_usb, intptr_t seqnum)
         /* Reload playlist */
         playlist_resume();
     }
+    usb_stock_close();
 
     FOR_NB_SCREENS(i)
     {
@@ -254,7 +262,7 @@ void gui_usb_screen_run(bool early_usb, intptr_t seqnum)
 
 #ifdef HAVE_USB_PODLINK
     if (usb_disk_take_warning())
-        splash(2 * HZ, "Host flush unanswered: disk detached");
+        splash(2 * HZ, str(LANG_USB_FLUSH_TIMED_OUT));
 #endif
     pop_current_activity();
 }

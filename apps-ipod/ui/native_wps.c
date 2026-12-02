@@ -10,6 +10,8 @@
 #include "plugins/rock_compat.h"
 #include "core_alloc.h"
 #include "font.h"
+#include "fixedpoint.h"
+#include "memset16.h"
 #include "kernel.h"
 #include "lang.h"
 #include "lcd.h"
@@ -29,16 +31,22 @@
 #include "screens/playback/cider.h"
 #include "screens/playback/cider_wps.h"
 #include "screens/playback/wps.h"
+#include "screens/playback/stock_wps.h"
 #include "settings/settings.h"
 #include "system/format_time.h"
 #include "system/volume.h"
+#include "viewers/lyric_viewer/lyric_viewer.h"
 
+#include "idle.h"
 #include "native_chrome.h"
+#include "frame.h"
 #include "native_theme_runtime.h"
 #include "native_wps.h"
+#include "motion_schedule.h"
 #include "perf.h"
 #include "retained.h"
 #include "theme_art.h"
+#include "ultra_wps.h"
 
 #define COVER_EDGE 240
 #define BANDS 8
@@ -52,8 +60,11 @@
 /* Classic geometry, from the stock firmware's Now Playing at 320x240. The
  * cover turns away on its vertical axis: its near (left) edge is
  * CLASSIC_ART_NEAR rows tall, its far edge CLASSIC_ART_FAR rows, starting
- * CLASSIC_ART_DROP rows lower. A blank row separates it from a reflection
- * that fades out over CLASSIC_REFLECTION rows. */
+ * CLASSIC_ART_DROP rows lower. Each column's reflection mirrors it about a
+ * line CLASSIC_MIRROR_AXIS 256ths of a row below its bottom and fades out
+ * from CLASSIC_REFLECTION_ALPHA of 256 over CLASSIC_REFLECTION_SPAN 256ths
+ * of the column's height, inside CLASSIC_REFLECTION rows below the near
+ * edge. */
 #define CLASSIC_ART_X 9
 #define CLASSIC_ART_Y 33
 #define CLASSIC_ART_WIDTH 136
@@ -61,43 +72,46 @@
 #define CLASSIC_ART_FAR 119
 #define CLASSIC_ART_DROP 10
 #define CLASSIC_REFLECTION 68
-#define CLASSIC_REFLECTION_ALPHA 15 /* of 32 */
-#define CLASSIC_TEXT_X 158
+#define CLASSIC_MIRROR_AXIS 224
+#define CLASSIC_REFLECTION_SPAN 105
+#define CLASSIC_REFLECTION_ALPHA 125
+#define CLASSIC_TEXT_X 159
 #define CLASSIC_TEXT_WIDTH 156
 #define CLASSIC_TITLE_Y 68
 #define CLASSIC_TITLE_HEIGHT 24
-#define CLASSIC_ARTIST_Y 90
-#define CLASSIC_ALBUM_Y 108
-#define CLASSIC_INDEX_Y 145
+#define CLASSIC_ARTIST_Y 89
+#define CLASSIC_ALBUM_Y 107
+#define CLASSIC_INDEX_Y 144
 #define CLASSIC_LINE 17
 /* The progress and volume rows share one strip and slide through it. */
-#define CLASSIC_ROW_Y 203
 #define CLASSIC_ROW_HEIGHT 30
-#define CLASSIC_BAR_Y 4
-#define CLASSIC_BAR_HEIGHT 14
-#define CLASSIC_BAR_REFLECTION 11
-#define CLASSIC_BAR_VIEW (CLASSIC_BAR_HEIGHT + 1 + CLASSIC_BAR_REFLECTION)
-#define CLASSIC_TIME_Y 6
-#define CLASSIC_PROGRESS_X 54
-#define CLASSIC_PROGRESS_WIDTH 212
-#define CLASSIC_ELAPSED_X 14
-#define CLASSIC_REMAINING_RIGHT 310
+#define CLASSIC_BAR_VIEW \
+    (WPS_CLASSIC_BAR_HEIGHT + 1 + WPS_CLASSIC_BAR_REFLECTION)
 #define CLASSIC_VOLUME_X 56
 #define CLASSIC_VOLUME_WIDTH 208
 #define CLASSIC_QUIET_X 37
 #define CLASSIC_LOUD_X 274
 #define CLASSIC_SPEAKER_Y 12
 #define CLASSIC_SHUFFLE_X 292
-#define CLASSIC_SHUFFLE_Y 25
+#define CLASSIC_REPEAT_X 296
+#define CLASSIC_MODE_Y 25
+#define CLASSIC_SHUFFLE_WIDTH 18
+#define CLASSIC_MODE_GAP 5
 /* 4.0 s and 270 ms at the panel's 66.96 Hz. */
 #define CLASSIC_VOLUME_HOLD ANIM_F(268)
 #define CLASSIC_SLIDE_FRAMES ANIM_F(18)
+/* Fruit Company Ultra's dissolves on a track change: the title block's
+ * changed lines arrive ULTRA_SLIDE px from the right. */
+#define ULTRA_SLIDE 16
+#define ULTRA_TEXT_FRAMES ANIM_F(22)
+#define ULTRA_COVER_FRAMES ANIM_F(26)
 
 enum wps_view {
     WPS_ROOT, WPS_COVER, WPS_PANEL, WPS_TITLE, WPS_ARTIST,
     WPS_PROGRESS, WPS_PROGRESS_FILL, WPS_INDEX, WPS_REMAINING, WPS_SPECTRUM,
     WPS_VOLUME, WPS_VOLUME_FILL, WPS_HEADER, WPS_ALBUM, WPS_ELAPSED,
-    WPS_ROW, WPS_TIMELINE, WPS_SHUFFLE, WPS_VIEW_COUNT,
+    WPS_ROW, WPS_TIMELINE, WPS_SHUFFLE, WPS_STOCK_SCRUB, WPS_STOCK_RATING,
+    WPS_STOCK_SHUFFLE, WPS_STOCK_REPEAT, WPS_VIEW_COUNT,
 };
 
 struct wps_label {
@@ -124,6 +138,9 @@ struct native_wps {
     struct ui_theme theme;
     struct wps_label title, artist, album, index, elapsed, remaining;
     struct wps_progress progress;
+    struct stock_wps_controls stock;
+    enum stock_wps_mode stock_row;
+    int repeat_mode;
     struct ui_track volume_width, volume_reveal, blur_reveal;
     struct native_chrome chrome;
     char title_text[MAX_PATH], artist_text[MAX_PATH], album_text[MAX_PATH];
@@ -135,11 +152,13 @@ struct native_wps {
     int progress_span, volume_span;
     int level[BANDS], peak[BANDS];
     long meter_due;
-    unsigned motion_trace;
+    struct ui_motion motion_trace;
     bool volume_visible, volume_muted, volume_known, remote_meter, motion_tried;
     bool current_art_only, cover_backdrop, wait_for_blur, labels_frozen;
-    bool classic, chrome_ready;
+    bool classic, chrome_ready, stock_controls;
+    struct ultra_wps ultra;
     void (*landing)(const struct ui_rect *clip);
+    int turn_cover, turn_cover_side;
     unsigned reveal_base;
     char cover_remote_key[65];
 };
@@ -366,6 +385,23 @@ static void paint_label(const struct ui_view *view, const struct ui_view_frame *
     lcd_set_viewport(previous);
 }
 
+/* Stock's Now Playing draws its controls and text on a UI layer that the
+ * LCD lays over the cover's layer; drawn over the cover here, they blend as
+ * that layer does. */
+static void over_cover(bool on)
+{
+    lcd_set_glyph_layer(on);
+    stock_art_over_layer(on);
+}
+
+static void paint_classic_label(const struct ui_view *view,
+                                const struct ui_view_frame *frame)
+{
+    over_cover(true);
+    paint_label(view, frame);
+    over_cover(false);
+}
+
 static void paint_progress(const struct ui_view *view, const struct ui_view_frame *frame)
 {
     (void)view;
@@ -455,12 +491,13 @@ static fb_data mix4(fb_data a, fb_data b, fb_data c, fb_data d)
     return ((rb >> 2) & 0xf81f) | ((g >> 2) & 0x07e0);
 }
 
-/* a over b, with a weighing `w` of 32. */
-static fb_data blend32(fb_data a, fb_data b, unsigned w)
+/* a over b, with a weighing `w` of 256. */
+static fb_data blend256(fb_data a, fb_data b, unsigned w)
 {
-    unsigned rb = ((a & 0xf81f) * w + (b & 0xf81f) * (32 - w)) >> 5;
-    unsigned g = ((a & 0x07e0) * w + (b & 0x07e0) * (32 - w)) >> 5;
-    return (rb & 0xf81f) | (g & 0x07e0);
+    unsigned r = ((a >> 11) * w + (b >> 11) * (256 - w)) >> 8;
+    unsigned g = (((a >> 5) & 63) * w + ((b >> 5) & 63) * (256 - w)) >> 8;
+    unsigned bl = ((a & 31) * w + (b & 31) * (256 - w)) >> 8;
+    return r << 11 | g << 5 | bl;
 }
 
 /* The cover's pixels, or with none a drawn placeholder: a pair of beamed
@@ -469,12 +506,14 @@ struct art_source {
     const fb_data *pixels;
     int stride, side;
     fb_data paper, ink;
+    bool column_major;
 };
 
 static fb_data art_pixel(const struct art_source *src, int u, int v)
 {
     if (src->pixels)
-        return src->pixels[v * src->stride + u];
+        return src->column_major ? src->pixels[u * src->stride + v] :
+                                   src->pixels[v * src->stride + u];
     static const struct { int8_t x, y; } heads[] = { { 37, 66 }, { 58, 60 } };
     for (size_t i = 0; i < ARRAYLEN(heads); i++)
     {
@@ -549,6 +588,7 @@ static bool paint_turned(const struct ui_view_frame *frame, fb_data under,
                                   UI_COLOR_HANDOFF_COVER_PLACEHOLDER, NULL);
     src.paper = LCD_RGBPACK(rgb >> 16, (rgb >> 8) & 255, rgb & 255);
     struct bitmap *art = NULL;
+    const fb_data *thumbnail = NULL;
     bool pinned = wps->art_handle >= 0 && wps_art_pin(wps->art_handle, true);
     if (pinned && wps_art_bitmap(wps->art_handle, &art) && art->data &&
         art->width > 0 && art->height > 0)
@@ -559,6 +599,13 @@ static bool paint_turned(const struct ui_view_frame *frame, fb_data under,
         src.pixels = (const fb_data *)art->data +
             (art->height - src.side) / 2 * art->width +
             (art->width - src.side) / 2;
+    }
+    else if (wps->turn_cover > 0)
+    {
+        thumbnail = core_get_data_pinned(wps->turn_cover);
+        src.pixels = thumbnail;
+        src.stride = src.side = wps->turn_cover_side;
+        src.column_major = true;
     }
     else if (wps->landing)
     {
@@ -585,21 +632,21 @@ static bool paint_turned(const struct ui_view_frame *frame, fb_data under,
         {
             const struct art_column *col = &column[c];
             int bottom = col->top + col->height;
-            /* Mirror about the blank row's middle. */
-            int start = bottom + 256, end = start + CLASSIC_REFLECTION * 256;
+            int axis = bottom + CLASSIC_MIRROR_AXIS;
+            int start = axis + 128;
+            int end = start + col->height * CLASSIC_REFLECTION_SPAN / 256;
             fb_data pixel = under;
             int cover = reflect ? overlap(y, start, end) : 0;
             if (cover)
             {
                 int fade = CLASSIC_REFLECTION_ALPHA * (end - y - 128) /
                            (end - start);
-                fb_data mirror = art_sample(&src, col,
-                                            2 * (bottom + 128) - y - 256);
-                pixel = blend32(mirror, pixel, fade * cover >> 8);
+                fb_data mirror = art_sample(&src, col, 2 * axis - y - 256);
+                pixel = blend256(mirror, pixel, MAX(fade, 0) * cover >> 8);
             }
             cover = overlap(y, col->top, bottom);
             if (cover)
-                pixel = blend32(art_sample(&src, col, y), pixel, cover >> 3);
+                pixel = blend256(art_sample(&src, col, y), pixel, cover);
             row[c] = pixel;
         }
         lcd_bitmap(row + first, frame->bounds.x - frame->clip.x + first,
@@ -607,8 +654,63 @@ static bool paint_turned(const struct ui_view_frame *frame, fb_data under,
     }
     if (pinned)
         wps_art_pin(wps->art_handle, false);
+    if (thumbnail)
+        core_put_data_pinned((void *)thumbnail);
     lcd_set_viewport(previous);
     return src.pixels != NULL;
+}
+
+/* Reproject the settled cover and its reflection together. The left
+ * edge is the hinge. The far edge moves away from the camera as it turns. */
+void native_wps_lyrics_departure(fb_data *out, const fb_data *back,
+                                 int top, int progress)
+{
+    const int bottom = WPS_CLASSIC_PROGRESS_TOP;
+    if (!progress)
+    {
+        memcpy(out + top * LCD_WIDTH, back + top * LCD_WIDTH,
+               (bottom - top) * LCD_WIDTH * sizeof(*out));
+        return;
+    }
+
+    int shift = (LCD_WIDTH - CLASSIC_TEXT_X) * progress / 256;
+    int text_x = CLASSIC_TEXT_X + shift;
+    for (int y = top; y < bottom; ++y)
+    {
+        const fb_data *src = back + y * LCD_WIDTH;
+        fb_data *dst = out + y * LCD_WIDTH;
+        memset16(dst, src[0], text_x);
+        memcpy(dst + text_x, src + CLASSIC_TEXT_X,
+               (LCD_WIDTH - text_x) * sizeof(*out));
+    }
+
+    if (progress >= 256)
+        return;
+    long cosine;
+    long sine = fp_sincos((unsigned long)progress << 22, &cosine);
+    int depth = (sine >> 23) / 3;
+    int width = CLASSIC_ART_WIDTH * (cosine >> 23) / (256 + depth);
+    int left = CLASSIC_ART_X * (256 - progress) / 256;
+    int pivot_y = CLASSIC_ART_Y + CLASSIC_ART_NEAR / 2;
+    for (int x = 0; x < width; ++x)
+    {
+        int u = (2 * x + 1) * 128 / width;
+        /* Undo perspective foreshortening to find the original column. */
+        int t = u * 256 / (256 + depth - depth * u / 256);
+        int src_x = CLASSIC_ART_X + t * CLASSIC_ART_WIDTH / 256;
+        int z = depth * t / 256;
+        int step = (256 + z) << 4;
+        int start = MAX(top, CLASSIC_ART_Y);
+        int sample = (pivot_y << 12) + (start - pivot_y) * step;
+        for (int y = start; y < bottom; ++y, sample += step)
+        {
+            int src_y = sample >> 12;
+            if (src_y >= bottom)
+                break;
+            if (src_y >= CLASSIC_ART_Y)
+                out[y * LCD_WIDTH + left + x] = back[src_y * LCD_WIDTH + src_x];
+        }
+    }
 }
 
 static void paint_art(const struct ui_view *view,
@@ -633,20 +735,20 @@ static void paint_bar(const struct ui_view_frame *frame,
     int offset = frame->clip.y - frame->bounds.y;
     for (int y = 0; y < viewport.height; ++y)
     {
-        int row = offset + y, reflect = row - CLASSIC_BAR_HEIGHT - 1;
+        int row = offset + y, reflect = row - WPS_CLASSIC_BAR_HEIGHT - 1;
         if (reflect >= 0)
-            row = CLASSIC_BAR_HEIGHT - 1 - reflect;
-        else if (row >= CLASSIC_BAR_HEIGHT)
+            row = WPS_CLASSIC_BAR_HEIGHT - 1 - reflect;
+        else if (row >= WPS_CLASSIC_BAR_HEIGHT)
             continue;
         uint32_t rgb = ui_theme_gradient_at(gradient, row,
-                                            CLASSIC_BAR_HEIGHT, fallback);
+                                            WPS_CLASSIC_BAR_HEIGHT, fallback);
         lcd_set_foreground(LCD_RGBPACK(rgb >> 16, (rgb >> 8) & 255,
                                        rgb & 255));
         if (reflect < 0)
             lcd_hline(0, viewport.width - 1, y);
         else
         {
-            const int rows = CLASSIC_BAR_REFLECTION;
+            const int rows = WPS_CLASSIC_BAR_REFLECTION;
             lcd_blendrect(0, y, viewport.width, 1,
                           (5 * (rows - reflect) + rows - 1) / rows);
         }
@@ -654,10 +756,25 @@ static void paint_bar(const struct ui_view_frame *frame,
     lcd_set_viewport(previous);
 }
 
+/* Stock's track is its own bar from where the fill ends: a tile repeated
+ * from there, the last one against the right end. The fill's tile repeats
+ * from the left. Both carry their reflection. */
 static void paint_track(const struct ui_view *view,
                         const struct ui_view_frame *frame)
 {
-    (void)view;
+    if (ui_theme_art(&wps->theme) && stock_art_ready())
+    {
+        /* The progress and volume tracks each hold their fill. */
+        const struct ui_view *fill = view->first_child;
+        int filled = fill ? MIN(MAX(fill->value[UI_WIDTH], 0),
+                                frame->bounds.width) : 0;
+        over_cover(true);
+        ui_art_tile(STOCK_ART_NOWPLAYING_PROGRESSBAR_ACTIVE_BACKGROUND,
+                    frame->bounds.x + filled, frame->bounds.y,
+                    frame->bounds.width - filled, true, frame->clip);
+        over_cover(false);
+        return;
+    }
     paint_bar(frame, &wps->theme.gradient[UI_GRADIENT_PROGRESS_TRACK],
               wps->muted_rgb);
 }
@@ -666,6 +783,17 @@ static void paint_fill(const struct ui_view *view,
                        const struct ui_view_frame *frame)
 {
     (void)view;
+    if (ui_theme_art(&wps->theme) && stock_art_ready())
+    {
+        over_cover(true);
+        ui_art_tile(STOCK_ART_NOWPLAYING_PROGRESSBAR_ACTIVE_FILL,
+                    frame->bounds.x, frame->bounds.y, frame->bounds.width,
+                    false, frame->clip);
+        over_cover(false);
+        if (view == &wps->view[WPS_PROGRESS_FILL])
+            ultra_wps_paint_gloss(&wps->ultra, frame->bounds, frame->clip);
+        return;
+    }
     paint_bar(frame, &wps->theme.gradient[UI_GRADIENT_PROGRESS],
               wps->accent_rgb);
 }
@@ -700,10 +828,12 @@ static void paint_shuffle(const struct ui_view *view,
                                                FONT_SYSFIXED);
     int x = frame->bounds.x - frame->clip.x;
     int y = frame->bounds.y - frame->clip.y;
-    const struct ui_art *art = ui_theme_art(&wps->theme, UI_ART_SHUFFLE);
-    if (art)
+    if (wps->classic && ui_theme_art(&wps->theme))
     {
-        ui_art_draw(art, x, y, art->width);
+        over_cover(true);
+        stock_art_draw(STOCK_ART_NOWPLAYING_CLASSIC_SHUFFLE, frame->bounds.x,
+                       frame->bounds.y, frame->clip);
+        over_cover(false);
         lcd_set_viewport(previous);
         return;
     }
@@ -731,14 +861,16 @@ static void paint_classic_volume(const struct ui_view *view,
     int x = frame->bounds.x - frame->clip.x;
     int y = frame->bounds.y - frame->clip.y + CLASSIC_SPEAKER_Y;
     lcd_set_foreground(wps->fg);
-    const struct ui_art *quiet = ui_theme_art(&wps->theme,
-                                              UI_ART_SPEAKER_QUIET);
-    if (quiet)
+    if (ui_theme_art(&wps->theme))
     {
-        ui_art_draw(quiet, x + CLASSIC_QUIET_X, y, quiet->width);
-        const struct ui_art *loud = ui_theme_art(&wps->theme,
-                                                 UI_ART_SPEAKER_LOUD);
-        ui_art_draw(loud, x + CLASSIC_LOUD_X, y, loud->width);
+        /* Stock's speakers stand level with the bar's top. */
+        y = frame->bounds.y + WPS_CLASSIC_BAR_Y;
+        over_cover(true);
+        stock_art_draw(STOCK_ART_NOWPLAYING_WHITE_VOLUME_LOW,
+                       frame->bounds.x + CLASSIC_QUIET_X, y, frame->clip);
+        stock_art_draw(STOCK_ART_NOWPLAYING_WHITE_VOLUME_HIGH,
+                       frame->bounds.x + CLASSIC_LOUD_X, y, frame->clip);
+        over_cover(false);
     }
     else
     {
@@ -749,7 +881,8 @@ static void paint_classic_volume(const struct ui_view *view,
 
     struct ui_view_frame track = *frame;
     track.bounds = (struct ui_rect){ frame->bounds.x + CLASSIC_VOLUME_X,
-        frame->bounds.y + CLASSIC_BAR_Y, wps->volume_span, CLASSIC_BAR_VIEW };
+        frame->bounds.y + WPS_CLASSIC_BAR_Y, wps->volume_span,
+        CLASSIC_BAR_VIEW };
     int x0 = MAX(track.bounds.x, frame->clip.x);
     int y0 = MAX(track.bounds.y, frame->clip.y);
     int x1 = MIN(track.bounds.x + track.bounds.width,
@@ -763,10 +896,133 @@ static void paint_classic_volume(const struct ui_view *view,
     }
 }
 
+static void paint_stock_scrub(const struct ui_view *view,
+                              const struct ui_view_frame *frame)
+{
+    (void)view;
+    struct ui_rect bar = { frame->bounds.x + WPS_CLASSIC_PROGRESS_X,
+                           frame->bounds.y + WPS_CLASSIC_BAR_Y,
+                           WPS_CLASSIC_PROGRESS_WIDTH, CLASSIC_BAR_VIEW };
+    struct ui_rect clip = frame->clip;
+    int left = MAX(bar.x, clip.x);
+    int right = MIN(bar.x + bar.width, clip.x + clip.width);
+    if (left < right)
+    {
+        clip.x = left;
+        clip.width = right - left;
+        unsigned long length = wps->stock.length;
+        int offset = length ? (uint64_t)wps->stock.position *
+                              (bar.width - 1) / length : 0;
+        over_cover(true);
+        ui_art_tile(STOCK_ART_NOWPLAYING_PROGRESSBAR_ACTIVE_BACKGROUND,
+                    bar.x, bar.y, bar.width, true, clip);
+        stock_art_draw(STOCK_ART_NOWPLAYING_PROGRESSBAR_SCRUB,
+                       bar.x + offset - 6, bar.y, clip);
+        over_cover(false);
+    }
+
+    struct viewport viewport;
+    struct viewport *previous = paint_viewport(&viewport, frame,
+                                               wps->elapsed.font);
+    char elapsed[24], remaining[24] = "-";
+    format_time(elapsed, sizeof(elapsed), MIN(wps->stock.position, LONG_MAX));
+    format_time(remaining + 1, sizeof(remaining) - 1,
+                MIN(wps->stock.length - wps->stock.position, LONG_MAX));
+    int x = frame->bounds.x - frame->clip.x;
+    int y = frame->bounds.y - frame->clip.y + WPS_CLASSIC_TIME_Y;
+    int width = font_getstringsize((const unsigned char *)remaining, NULL,
+                                   NULL, viewport.font);
+    over_cover(true);
+    lcd_putsxy(x + WPS_CLASSIC_ELAPSED_X, y, (const unsigned char *)elapsed);
+    lcd_putsxy(x + WPS_CLASSIC_REMAINING_RIGHT - width, y,
+               (const unsigned char *)remaining);
+    over_cover(false);
+    lcd_set_viewport(previous);
+}
+
+static void paint_stock_rating(const struct ui_view *view,
+                                const struct ui_view_frame *frame)
+{
+    (void)view;
+    int x = frame->bounds.x + (LCD_WIDTH - 5 * 22) / 2;
+    over_cover(true);
+    for (int i = 0; i < 5; ++i)
+        stock_art_draw(i < wps->stock.stars ?
+                       STOCK_ART_NOWPLAYING_LARGE_BLUE_STAR :
+                       STOCK_ART_NOWPLAYING_DOT,
+                       x + 22 * i, frame->bounds.y, frame->clip);
+    over_cover(false);
+}
+
+static void paint_stock_shuffle(const struct ui_view *view,
+                                 const struct ui_view_frame *frame)
+{
+    (void)view;
+    static const int labels[] = { LANG_OFF, LANG_FRUIT_SONGS, LANG_ALBUMS };
+    static const int widths[] = { 51, 70, 81 };
+    int count = wps->stock.remote ? 2 : 3;
+    int x = frame->bounds.x + 69, y = frame->bounds.y;
+    int width = wps->stock.remote ? widths[0] + widths[1] : 202;
+    if (wps->stock.remote)
+        x += (202 - width) / 2;
+    int selected = wps->stock.shuffle;
+    int left = x;
+    for (int i = 0; i < selected && i < count; ++i)
+        left += widths[i];
+
+    over_cover(true);
+    stock_art_draw(STOCK_ART_NOWPLAYING_LARGE_SHUFFLE, x - 39, y + 5,
+                   frame->clip);
+    stock_art_draw(STOCK_ART_OPTIONBAR_NOWPLAYING_WELL_LEFTCAP, x, y,
+                   frame->clip);
+    ui_art_tile(STOCK_ART_OPTIONBAR_NOWPLAYING_WELL_CENTER, x + 8, y,
+                width - 16, false, frame->clip);
+    stock_art_draw(STOCK_ART_OPTIONBAR_NOWPLAYING_WELL_RIGHTCAP,
+                   x + width - 8, y, frame->clip);
+    if ((unsigned)selected < (unsigned)count)
+    {
+        stock_art_draw(STOCK_ART_OPTIONBAR_NOWPLAYING_THUMB_LEFTCAP,
+                       left, y, frame->clip);
+        ui_art_tile(STOCK_ART_OPTIONBAR_NOWPLAYING_THUMB_CENTER, left + 8, y,
+                    widths[selected] - 16, false, frame->clip);
+        stock_art_draw(STOCK_ART_OPTIONBAR_NOWPLAYING_THUMB_RIGHTCAP,
+                       left + widths[selected] - 8, y, frame->clip);
+    }
+
+    struct viewport viewport;
+    struct viewport *previous = paint_viewport(&viewport, frame, wps->index.font);
+    for (int i = 0; i < count; ++i)
+    {
+        const unsigned char *text = (const unsigned char *)str(labels[i]);
+        int tw = font_getstringsize(text, NULL, NULL, viewport.font);
+        lcd_set_foreground(i == selected ? LCD_RGBPACK(0, 121, 206) : wps->fg);
+        lcd_putsxy(x + (widths[i] - tw) / 2 - frame->clip.x,
+                   y + 7 - frame->clip.y, text);
+        x += widths[i];
+    }
+    lcd_set_viewport(previous);
+    over_cover(false);
+}
+
+static void paint_stock_repeat(const struct ui_view *view,
+                                const struct ui_view_frame *frame)
+{
+    (void)view;
+    over_cover(true);
+    stock_art_draw(wps->repeat_mode == REPEAT_ONE ?
+                   STOCK_ART_NOWPLAYING_CLASSIC_REPEAT_ONCE :
+                   STOCK_ART_NOWPLAYING_CLASSIC_REPEAT, frame->bounds.x,
+                   frame->bounds.y, frame->clip);
+    over_cover(false);
+}
+
 static const struct ui_view_ops background_ops = { .paint = paint_background };
 static const struct ui_view_ops cover_ops = { .paint = paint_cover };
 static const struct ui_view_ops panel_ops = { .paint = paint_panel };
 static const struct ui_view_ops label_ops = { .paint = paint_label };
+static const struct ui_view_ops classic_label_ops = {
+    .paint = paint_classic_label
+};
 static const struct ui_view_ops progress_ops = { .paint = paint_progress };
 static const struct ui_view_ops progress_fill_ops = { .paint = paint_progress_fill };
 static const struct ui_view_ops meter_ops = { .paint = paint_meter };
@@ -776,6 +1032,12 @@ static const struct ui_view_ops art_ops = { .paint = paint_art };
 static const struct ui_view_ops track_ops = { .paint = paint_track };
 static const struct ui_view_ops fill_ops = { .paint = paint_fill };
 static const struct ui_view_ops shuffle_ops = { .paint = paint_shuffle };
+static const struct ui_view_ops stock_scrub_ops = { .paint = paint_stock_scrub };
+static const struct ui_view_ops stock_rating_ops = { .paint = paint_stock_rating };
+static const struct ui_view_ops stock_shuffle_ops = {
+    .paint = paint_stock_shuffle
+};
+static const struct ui_view_ops stock_repeat_ops = { .paint = paint_stock_repeat };
 static const struct ui_view_ops classic_volume_ops = {
     .paint = paint_classic_volume
 };
@@ -807,13 +1069,19 @@ static const struct ui_rect turned_face = {
     CLASSIC_ART_X, CLASSIC_ART_Y, CLASSIC_ART_WIDTH, CLASSIC_ART_NEAR
 };
 
+bool native_wps_sheet_ready(void)
+{
+    return !active || wps->theme.background[UI_BG_WPS] != UI_BG_COVER_SCRIM ||
+           wps->background > 0;
+}
+
 bool native_wps_art_turned(void)
 {
     return active ? wps->classic :
         ui_theme_style(UI_STYLE_WPS_LAYOUT) == UI_WPS_LAYOUT_CLASSIC;
 }
 
-/* Scrim's square or the turned cover. Light has neither. */
+/* Scrim's square or the turned cover. A solid custom page can omit both. */
 static bool has_art_slot(void)
 {
     return wps->classic ||
@@ -880,63 +1148,126 @@ void native_wps_copy_art(fb_data *dst, int side)
     wps_art_pin(wps->art_handle, false);
 }
 
-/* The page slides under Scrim's stationary artwork and its controls pass
- * over it. Light's opaque page covers the original scene from the left. The
- * turned cover stays where it is too; the page brings its reflection, and
- * the landing draws the part of the cover the page has not reached. */
-void native_wps_paint_slide(int hidden, fb_data base)
+/* Children of a moving view keep their own offsets and clipping. */
+static const uint8_t chrome_edge[WPS_VIEW_COUNT] = {
+    [WPS_HEADER] = WPS_CHROME_TOP,
+    [WPS_VOLUME] = WPS_CHROME_TOP,
+    [WPS_PANEL] = WPS_CHROME_LEFT,
+    [WPS_SPECTRUM] = WPS_CHROME_LEFT,
+    [WPS_TITLE] = WPS_CHROME_RIGHT,
+    [WPS_ARTIST] = WPS_CHROME_RIGHT,
+    [WPS_ALBUM] = WPS_CHROME_RIGHT,
+    [WPS_SHUFFLE] = WPS_CHROME_RIGHT,
+    [WPS_STOCK_REPEAT] = WPS_CHROME_RIGHT,
+    [WPS_ROW] = WPS_CHROME_BOTTOM,
+    [WPS_INDEX] = WPS_CHROME_BOTTOM,
+    [WPS_PROGRESS] = WPS_CHROME_BOTTOM,
+    [WPS_REMAINING] = WPS_CHROME_BOTTOM,
+};
+
+static enum wps_chrome_edge view_edge(enum wps_view id)
+{
+    return id == WPS_INDEX && wps->classic ? WPS_CHROME_RIGHT : chrome_edge[id];
+}
+
+void native_wps_chrome_bounds(struct ui_rect *bounds)
+{
+    memset(bounds, 0, WPS_CHROME_EDGES * sizeof(*bounds));
+    for (int i = WPS_COVER + 1; i < WPS_VIEW_COUNT; i++)
+    {
+        const struct ui_view *view = &wps->view[i];
+        if (view->parent != &wps->view[WPS_ROOT] || !view->value[UI_OPACITY])
+            continue;
+        struct ui_rect rect = view_bounds(i);
+        int x = MAX(0, rect.x + view->value[UI_OFFSET_X]);
+        int y = MAX(0, rect.y + view->value[UI_OFFSET_Y]);
+        int right = MIN(LCD_WIDTH, rect.x + view->value[UI_OFFSET_X] +
+                                  rect.width);
+        int bottom = MIN(LCD_HEIGHT, rect.y + view->value[UI_OFFSET_Y] +
+                                    rect.height);
+        if (right <= x || bottom <= y)
+            continue;
+        struct ui_rect *group = &bounds[view_edge(i)];
+        if (group->width)
+        {
+            right = MAX(right, group->x + group->width);
+            bottom = MAX(bottom, group->y + group->height);
+            x = MIN(x, group->x);
+            y = MIN(y, group->y);
+        }
+        *group = (struct ui_rect){x, y, right - x, bottom - y};
+    }
+}
+
+struct ui_rect native_wps_chrome_pose(struct ui_rect bounds,
+                                     enum wps_chrome_edge edge,
+                                     unsigned hidden)
+{
+    int travel;
+    switch (edge)
+    {
+    case WPS_CHROME_TOP:    travel = bounds.y + bounds.height; break;
+    case WPS_CHROME_BOTTOM: travel = LCD_HEIGHT - bounds.y; break;
+    case WPS_CHROME_LEFT:   travel = bounds.x + bounds.width; break;
+    case WPS_CHROME_RIGHT:  travel = LCD_WIDTH - bounds.x; break;
+    default: return bounds;
+    }
+    int offset = (travel * hidden + WPS_CHROME_HIDDEN / 2) / WPS_CHROME_HIDDEN;
+    if (edge == WPS_CHROME_TOP)
+        bounds.y -= offset;
+    else if (edge == WPS_CHROME_BOTTOM)
+        bounds.y += offset;
+    else if (edge == WPS_CHROME_LEFT)
+        bounds.x -= offset;
+    else
+        bounds.x += offset;
+    return bounds;
+}
+
+/* Paint the unshifted backdrop and cover for the end of the stock turn. */
+void native_wps_paint_backing(void)
+{
+    struct ui_rect screen = view_bounds(WPS_ROOT);
+    struct ui_view_frame frame = { .bounds = screen, .clip = screen };
+    paint_background(&wps->view[WPS_ROOT], &frame);
+    frame.bounds = frame.clip = view_bounds(WPS_COVER);
+    wps->view[WPS_COVER].ops->paint(&wps->view[WPS_COVER], &frame);
+}
+
+/* Slide the controls over the artwork, which is already at its landing. */
+void native_wps_paint_slide(unsigned hidden, fb_data base)
 {
     if (!active || rock_ui_raw())
         return;
-    struct ui_view *root = &wps->view[WPS_ROOT];
-    struct ui_view *cover = &wps->view[WPS_COVER];
-    const struct ui_view_ops *cover_paint = cover->ops;
-    struct ui_rect screen = view_bounds(WPS_ROOT);
-    hidden = MIN(MAX(hidden, 0), LCD_WIDTH);
     if (!hidden)
     {
         /* The turned cover keeps a return landing past the whole page. */
         void (*landing)(const struct ui_rect *clip) = wps->landing;
-        ui_page_invalidate(&wps->page, screen);
-        ui_page_paint(&wps->page);
+        native_wps_paint_prepared();
         if (wps->classic)
             wps->landing = landing;
         return;
     }
 
-    int width = LCD_WIDTH - hidden;
+    int width = (LCD_WIDTH * (WPS_CHROME_HIDDEN - hidden) +
+                 WPS_CHROME_HIDDEN / 2) / WPS_CHROME_HIDDEN;
+    const struct ui_rect exposed = {width, 0, LCD_WIDTH - width, LCD_HEIGHT};
+    struct ui_view *cover = &wps->view[WPS_COVER];
+    struct ui_rect slot = view_bounds(WPS_COVER);
+    struct ui_view_frame frame = { .bounds = slot, .clip = slot };
     struct viewport *previous = lcd_set_viewport(NULL);
     lcd_set_drawmode(DRMODE_SOLID);
-    lcd_set_foreground(base);
-    lcd_fillrect(width, 0, hidden, LCD_HEIGHT);
-    if (wps->landing && !has_art_slot())
-    {
-        const struct ui_rect exposed = {width, 0, hidden, LCD_HEIGHT};
-        wps->landing(&exposed);
-    }
-    if (width && wps->background > 0)
-    {
-        fb_data *src = core_get_data_pinned(wps->background);
-        lcd_bitmap_part(src, hidden, 0, LCD_WIDTH, 0, 0, width, LCD_HEIGHT);
-        core_put_data_pinned(src);
-        reveal_background(width, LCD_HEIGHT);
-    }
-    else if (width)
-    {
-        lcd_set_foreground(wps->bg);
-        lcd_fillrect(0, 0, width, LCD_HEIGHT);
-    }
-    lcd_set_viewport(previous);
-
     if (wps->classic)
     {
-        struct ui_rect slot = view_bounds(WPS_COVER);
+        /* Keep the stock reflection's reveal if the turn cannot retain it. */
+        lcd_set_foreground(base);
+        lcd_fillrect(width, 0, LCD_WIDTH - width, LCD_HEIGHT);
+        lcd_set_foreground(wps->bg);
+        lcd_fillrect(0, 0, width, LCD_HEIGHT);
         int edge = MIN(MAX(width, slot.x), slot.x + slot.width);
-        struct ui_view_frame frame = { .bounds = slot, .clip = slot };
         frame.clip.width = edge - slot.x;
         if (frame.clip.width)
             paint_turned(&frame, wps->bg, true);
-        const struct ui_rect exposed = {width, 0, hidden, LCD_HEIGHT};
         frame.clip.x = edge;
         frame.clip.width = slot.x + slot.width - edge;
         if (wps->landing)
@@ -944,29 +1275,67 @@ void native_wps_paint_slide(int hidden, fb_data base)
         else if (frame.clip.width)
             paint_turned(&frame, base, false);
     }
-    else if (wps->theme.background[UI_BG_WPS] == UI_BG_COVER_SCRIM)
+    else
     {
-        struct ui_rect slot = view_bounds(WPS_COVER);
-        struct ui_view_frame frame = { .bounds = slot, .clip = slot };
-        if (!width && wps->landing)
-            paint_landing(&frame);
+        unsigned weight = hidden * 256 / WPS_CHROME_HIDDEN;
+        lcd_set_foreground(blend256(base, wps->bg, weight));
+        if (hidden == WPS_CHROME_HIDDEN || wps->background <= 0)
+            lcd_fillrect(0, 0, LCD_WIDTH, LCD_HEIGHT);
         else
-            paint_cover(cover, &frame);
+        {
+            native_wps_paint_background(lcd_current_viewport, wps->background,
+                                        wps->bg);
+            reveal_background(LCD_WIDTH, LCD_HEIGHT);
+            lcd_set_foreground(base);
+            lcd_blendrect(0, 0, LCD_WIDTH, LCD_HEIGHT, (weight * 15 + 128) / 256);
+        }
+        if (has_art_slot())
+        {
+            if (hidden == WPS_CHROME_HIDDEN && wps->landing)
+                paint_landing(&frame);
+            else
+                paint_cover(cover, &frame);
+        }
+        else if (wps->landing)
+            wps->landing(&exposed);
     }
-    if (!width)
-        return;
+    lcd_set_viewport(previous);
+    native_wps_paint_chrome(hidden);
+}
 
-    /* Views parked to the right of the page stay off the exposed scene. */
+void native_wps_paint_chrome(unsigned hidden)
+{
+    if (!active || rock_ui_raw() || hidden == WPS_CHROME_HIDDEN)
+        return;
+    struct ui_view *root = &wps->view[WPS_ROOT];
+    struct ui_view *cover = &wps->view[WPS_COVER];
+    const struct ui_view_ops *cover_paint = cover->ops;
+    struct ui_rect groups[WPS_CHROME_EDGES];
+    int dx[WPS_CHROME_EDGES], dy[WPS_CHROME_EDGES];
+    native_wps_chrome_bounds(groups);
+    for (int i = 0; i < WPS_CHROME_EDGES; i++)
+    {
+        struct ui_rect pose = native_wps_chrome_pose(groups[i], i, hidden);
+        dx[i] = pose.x - groups[i].x;
+        dy[i] = pose.y - groups[i].y;
+    }
+
     root->ops = NULL;
     cover->ops = NULL;
-    root->value[UI_OFFSET_X] -= hidden;
-    root->value[UI_CLIP_X] = hidden;
-    root->value[UI_CLIP_WIDTH] = width;
-    ui_page_invalidate(&wps->page, screen);
+    for (int i = WPS_COVER + 1; i < WPS_VIEW_COUNT; i++)
+        if (wps->view[i].parent == root)
+        {
+            wps->view[i].value[UI_OFFSET_X] += dx[view_edge(i)];
+            wps->view[i].value[UI_OFFSET_Y] += dy[view_edge(i)];
+        }
+    ui_page_invalidate(&wps->page, view_bounds(WPS_ROOT));
     ui_page_paint(&wps->page);
-    root->value[UI_CLIP_WIDTH] = -1;
-    root->value[UI_CLIP_X] = 0;
-    root->value[UI_OFFSET_X] += hidden;
+    for (int i = WPS_COVER + 1; i < WPS_VIEW_COUNT; i++)
+        if (wps->view[i].parent == root)
+        {
+            wps->view[i].value[UI_OFFSET_X] -= dx[view_edge(i)];
+            wps->view[i].value[UI_OFFSET_Y] -= dy[view_edge(i)];
+        }
     cover->ops = cover_paint;
     root->ops = &background_ops;
 }
@@ -1061,6 +1430,20 @@ static void refresh_progress(const struct wps_state *state, bool remote, uint32_
     /* Stock shows no fill at 0:00. */
     int width = length ? MAX(!wps->classic,
                              (int)(position * track_width / length)) : 0;
+    if (wps->ultra.on)
+    {
+        /* Letting go of a seek key lands where the preview shows. */
+        bool land = same_track &&
+                    (landed || (wps->ultra.seeking && !preview));
+        wps->ultra.seeking = preview;
+        if (!same_track || width != progress->target || land)
+            ultra_wps_fill(&wps->ultra, &wps->page, fill, width,
+                           !same_track ? ULTRA_FILL_TRACK :
+                           land ? ULTRA_FILL_LAND :
+                           preview ? ULTRA_FILL_SEEK : ULTRA_FILL_PLAY, now);
+        progress->target = width;
+        return;
+    }
     if (!same_track)
     {
         ui_page_set(&wps->page, fill, UI_WIDTH, width);
@@ -1191,7 +1574,9 @@ static void refresh_art(void)
     unsigned palette_generation = album_palette_generation();
     unsigned art_generation = album_art_generation();
     int handle = album_art_current();
-    if (wps->current_art_only || (wps->landing && has_art_slot()))
+    if (wps->turn_cover > 0)
+        handle = -1;
+    else if (wps->current_art_only || (wps->landing && has_art_slot()))
     {
         /* An ordinary WPS retains the last cover during a track change.
          * A flip belongs to the newly selected track, including missing art. */
@@ -1245,7 +1630,7 @@ static void refresh_art(void)
 /* Picking up a texture must not change the moving controls or their ink. */
 void native_wps_pick_up_art(void)
 {
-    if (!active || rock_ui_raw())
+    if (!active || rock_ui_raw() || wps->turn_cover > 0)
         return;
     int art = handoff_art();
     if (art >= 0)
@@ -1255,10 +1640,24 @@ void native_wps_pick_up_art(void)
     }
 }
 
+void native_wps_prepare_turn_art(int thumbnail, int side)
+{
+    native_wps_pick_up_art();
+    if (thumbnail > 0 && !native_wps_art_side())
+    {
+        /* Borrow the turn's texture for this track if its bitmap is late.
+         * One source supplies both the cover and its reflection. */
+        wps->turn_cover = thumbnail;
+        wps->turn_cover_side = side;
+        wps->art_handle = -1;
+    }
+}
+
 static void refresh_volume(const struct cider_status *source, bool remote, uint32_t now)
 {
-    bool visible = volume_changed_within(now, ui_frame_clock(
-        wps->classic ? CLASSIC_VOLUME_HOLD : VOLUME_HOLD_FRAMES));
+    bool visible = wps->stock_controls ? wps->stock.mode == STOCK_WPS_VOLUME :
+        volume_changed_within(now, ui_frame_clock(
+            wps->classic ? CLASSIC_VOLUME_HOLD : VOLUME_HOLD_FRAMES));
     int min = sound_min(SOUND_VOLUME);
     int max = sound_max(SOUND_VOLUME);
     int percent = remote ? source->volume :
@@ -1278,7 +1677,9 @@ static void refresh_volume(const struct cider_status *source, bool remote, uint3
         wps->volume_target = target;
         wps->volume_known = true;
     }
-    if (wps->volume_visible != visible && wps->classic)
+    if (wps->stock_controls)
+        wps->volume_visible = visible;
+    else if (wps->volume_visible != visible && wps->classic)
     {
         /* The incoming row enters from the right as the other leaves left. */
         struct ui_view *row = &wps->view[WPS_ROW];
@@ -1286,9 +1687,14 @@ static void refresh_volume(const struct cider_status *source, bool remote, uint3
         ui_page_set(&wps->page, visible ? timeline : overlay, UI_X, 0);
         ui_page_set(&wps->page, visible ? overlay : timeline, UI_X, LCD_WIDTH);
         ui_page_set(&wps->page, row, UI_OFFSET_X, 0);
-        ui_page_tween(&wps->page, &wps->volume_reveal, row, UI_OFFSET_X,
-                      -LCD_WIDTH, CLASSIC_SLIDE_FRAMES, false, now);
-        wps->volume_reveal.tween.easing = UI_EASE_QUAD;
+        if (wps->ultra.on)
+            ultra_wps_row(&wps->ultra, &wps->page, row, visible, now);
+        else
+        {
+            ui_page_tween(&wps->page, &wps->volume_reveal, row, UI_OFFSET_X,
+                          -LCD_WIDTH, CLASSIC_SLIDE_FRAMES, false, now);
+            wps->volume_reveal.tween.easing = UI_EASE_QUAD;
+        }
         wps->volume_visible = visible;
     }
     else if (wps->volume_visible != visible)
@@ -1313,6 +1719,8 @@ static void setup_page(void)
     const struct ui_rect bounds[WPS_VIEW_COUNT] = {
         [WPS_ROOT] = { 0, 0, LCD_WIDTH, LCD_HEIGHT },
         [WPS_COVER] = theme_cover_bounds(&wps->theme),
+        [WPS_SHUFFLE] = { LCD_WIDTH - 28, m[UI_METRIC_STATUS_HEIGHT] + 3,
+                          18, 14 },
         [WPS_PANEL] = { 0, m[UI_METRIC_WPS_PANEL_TOP], m[UI_METRIC_WPS_PROGRESS_WIDTH],
                         MAX(0, m[UI_METRIC_WPS_PROGRESS_Y] - m[UI_METRIC_WPS_PANEL_TOP]) },
         [WPS_TITLE] = { m[UI_METRIC_WPS_TITLE_X], m[UI_METRIC_WPS_TITLE_Y],
@@ -1355,13 +1763,17 @@ static void setup_page(void)
                                i == WPS_VOLUME_FILL ? WPS_VOLUME : WPS_ROOT;
         ui_view_append(&wps->view[parent], &wps->view[i]);
     }
+    ui_view_init(&wps->view[WPS_SHUFFLE], bounds[WPS_SHUFFLE],
+                 &shuffle_ops, NULL);
+    ui_view_append(&wps->view[WPS_ROOT], &wps->view[WPS_SHUFFLE]);
+    wps->view[WPS_SHUFFLE].value[UI_OPACITY] = 0;
     ui_page_init(&wps->page, &wps->view[WPS_ROOT]);
 }
 
 static void setup_classic(void)
 {
-    enum { ROW = CLASSIC_ROW_HEIGHT, TIME_W = CLASSIC_PROGRESS_X,
-           REMAINING_X = CLASSIC_REMAINING_RIGHT - TIME_W };
+    enum { ROW = CLASSIC_ROW_HEIGHT, TIME_W = WPS_CLASSIC_PROGRESS_X,
+           REMAINING_X = WPS_CLASSIC_REMAINING_RIGHT - TIME_W };
     static const struct {
         uint8_t id, parent;
         struct ui_rect bounds;
@@ -1378,31 +1790,36 @@ static void setup_classic(void)
                                  CLASSIC_TEXT_WIDTH, CLASSIC_LINE } },
         { WPS_INDEX, WPS_ROOT, { CLASSIC_TEXT_X, CLASSIC_INDEX_Y,
                                  CLASSIC_TEXT_WIDTH, CLASSIC_LINE } },
-        { WPS_SHUFFLE, WPS_ROOT, { CLASSIC_SHUFFLE_X, CLASSIC_SHUFFLE_Y,
-                                   18, 14 } },
-        { WPS_ROW, WPS_ROOT, { 0, CLASSIC_ROW_Y, 2 * LCD_WIDTH, ROW } },
+        { WPS_SHUFFLE, WPS_ROOT, { CLASSIC_SHUFFLE_X, CLASSIC_MODE_Y,
+                                   CLASSIC_SHUFFLE_WIDTH, 14 } },
+        { WPS_STOCK_REPEAT, WPS_ROOT, { CLASSIC_REPEAT_X, CLASSIC_MODE_Y,
+                                        19, 15 } },
+        { WPS_ROW, WPS_ROOT,
+                   { 0, WPS_CLASSIC_PROGRESS_TOP, 2 * LCD_WIDTH, ROW } },
         { WPS_TIMELINE, WPS_ROW, { 0, 0, LCD_WIDTH, ROW } },
-        { WPS_PROGRESS, WPS_TIMELINE, { CLASSIC_PROGRESS_X, CLASSIC_BAR_Y,
-                                        CLASSIC_PROGRESS_WIDTH,
-                                        CLASSIC_BAR_VIEW } },
+        { WPS_PROGRESS, WPS_TIMELINE,
+                        { WPS_CLASSIC_PROGRESS_X, WPS_CLASSIC_BAR_Y,
+                          WPS_CLASSIC_PROGRESS_WIDTH, CLASSIC_BAR_VIEW } },
         { WPS_PROGRESS_FILL, WPS_PROGRESS, { 0, 0, 0, CLASSIC_BAR_VIEW } },
-        { WPS_ELAPSED, WPS_TIMELINE, { CLASSIC_ELAPSED_X, CLASSIC_TIME_Y,
-                                       TIME_W - CLASSIC_ELAPSED_X,
-                                       CLASSIC_LINE } },
-        { WPS_REMAINING, WPS_TIMELINE, { REMAINING_X, CLASSIC_TIME_Y,
+        { WPS_ELAPSED, WPS_TIMELINE,
+                       { WPS_CLASSIC_ELAPSED_X, WPS_CLASSIC_TIME_Y,
+                         TIME_W - WPS_CLASSIC_ELAPSED_X, CLASSIC_LINE } },
+        { WPS_REMAINING, WPS_TIMELINE, { REMAINING_X, WPS_CLASSIC_TIME_Y,
                                          TIME_W, CLASSIC_LINE } },
         { WPS_VOLUME, WPS_ROW, { LCD_WIDTH, 0, LCD_WIDTH, ROW } },
-        { WPS_VOLUME_FILL, WPS_VOLUME, { CLASSIC_VOLUME_X, CLASSIC_BAR_Y,
+        { WPS_VOLUME_FILL, WPS_VOLUME, { CLASSIC_VOLUME_X, WPS_CLASSIC_BAR_Y,
                                          0, CLASSIC_BAR_VIEW } },
     };
     static const struct ui_view_ops *const ops[WPS_VIEW_COUNT] = {
         [WPS_HEADER] = &header_ops, [WPS_COVER] = &art_ops,
-        [WPS_INDEX] = &label_ops, [WPS_TITLE] = &label_ops,
-        [WPS_ARTIST] = &label_ops, [WPS_ALBUM] = &label_ops,
+        [WPS_INDEX] = &classic_label_ops, [WPS_TITLE] = &classic_label_ops,
+        [WPS_ARTIST] = &classic_label_ops, [WPS_ALBUM] = &classic_label_ops,
         [WPS_PROGRESS] = &track_ops, [WPS_PROGRESS_FILL] = &fill_ops,
-        [WPS_ELAPSED] = &label_ops, [WPS_REMAINING] = &label_ops,
+        [WPS_ELAPSED] = &classic_label_ops,
+        [WPS_REMAINING] = &classic_label_ops,
         [WPS_VOLUME] = &classic_volume_ops, [WPS_VOLUME_FILL] = &fill_ops,
         [WPS_SHUFFLE] = &shuffle_ops,
+        [WPS_STOCK_REPEAT] = &stock_repeat_ops,
     };
     void *const data[WPS_VIEW_COUNT] = {
         [WPS_INDEX] = &wps->index, [WPS_TITLE] = &wps->title,
@@ -1420,19 +1837,102 @@ static void setup_classic(void)
                      data[layout[i].id]);
         ui_view_append(&wps->view[layout[i].parent], view);
     }
+    /* The other stock playback page shares the entire progress strip. */
+    if (lyrics_classic_layout())
+        wps->view[WPS_COVER].value[UI_HEIGHT] =
+            WPS_CLASSIC_PROGRESS_TOP - CLASSIC_ART_Y;
     wps->view[WPS_HEADER].value[UI_HEIGHT] =
         wps->theme.metric[UI_METRIC_STATUS_HEIGHT];
     wps->artist.muted = wps->album.muted = wps->index.muted = true;
     wps->view[WPS_SHUFFLE].value[UI_OPACITY] = 0;
-    wps->progress_span = CLASSIC_PROGRESS_WIDTH;
+    wps->view[WPS_STOCK_REPEAT].value[UI_OPACITY] = 0;
+    wps->progress_span = WPS_CLASSIC_PROGRESS_WIDTH;
     wps->volume_span = CLASSIC_VOLUME_WIDTH;
+    if (wps->stock_controls)
+    {
+        static const struct {
+            enum wps_view id;
+            const struct ui_view_ops *ops;
+        } controls[] = {
+            { WPS_STOCK_SCRUB, &stock_scrub_ops },
+            { WPS_STOCK_RATING, &stock_rating_ops },
+            { WPS_STOCK_SHUFFLE, &stock_shuffle_ops },
+        };
+        /* The star points start four pixels above the progress strip. */
+        struct ui_view *row = &wps->view[WPS_ROW];
+        row->value[UI_Y] -= 4;
+        row->value[UI_HEIGHT] += 4;
+        wps->view[WPS_TIMELINE].value[UI_Y] += 4;
+        wps->view[WPS_VOLUME].value[UI_Y] += 4;
+        for (size_t i = 0; i < ARRAYLEN(controls); ++i)
+        {
+            struct ui_view *view = &wps->view[controls[i].id];
+            int y = controls[i].id == WPS_STOCK_RATING ? 0 : 4;
+            ui_view_init(view, (struct ui_rect){
+                2 * LCD_WIDTH, y, LCD_WIDTH, CLASSIC_ROW_HEIGHT
+            }, controls[i].ops, NULL);
+            ui_view_append(&wps->view[WPS_ROW], view);
+        }
+    }
     ui_page_init(&wps->page, &wps->view[WPS_ROOT]);
+}
+
+void native_wps_stock_controls(const struct stock_wps_controls *controls)
+{
+    if (!active || !wps->stock_controls)
+        return;
+    if (controls->mode == STOCK_WPS_SCRUB &&
+        (wps->stock.position != controls->position ||
+         wps->stock.length != controls->length))
+    {
+        wps->stock.position = controls->position;
+        wps->stock.length = controls->length;
+        ui_page_invalidate(&wps->page, view_bounds(WPS_STOCK_SCRUB));
+    }
+    if (controls->mode == STOCK_WPS_RATING && wps->stock.stars != controls->stars)
+    {
+        wps->stock.stars = controls->stars;
+        ui_page_invalidate(&wps->page, view_bounds(WPS_STOCK_RATING));
+    }
+    if (wps->stock.shuffle != controls->shuffle ||
+        wps->stock.remote != controls->remote)
+    {
+        wps->stock.shuffle = controls->shuffle;
+        wps->stock.remote = controls->remote;
+        ui_page_invalidate(&wps->page, view_bounds(WPS_STOCK_SHUFFLE));
+    }
+    wps->stock.mode = controls->mode;
+}
+
+static void refresh_stock_row(uint32_t now)
+{
+    static const enum wps_view panel[] = {
+        [STOCK_WPS_PROGRESS] = WPS_TIMELINE,
+        [STOCK_WPS_SCRUB] = WPS_STOCK_SCRUB,
+        [STOCK_WPS_RATING] = WPS_STOCK_RATING,
+        [STOCK_WPS_SHUFFLE] = WPS_STOCK_SHUFFLE,
+        [STOCK_WPS_VOLUME] = WPS_VOLUME,
+    };
+    if (wps->stock.mode == wps->stock_row)
+        return;
+    struct ui_view *row = &wps->view[WPS_ROW];
+    for (size_t i = 0; i < ARRAYLEN(panel); ++i)
+    {
+        int x = i == (unsigned)wps->stock_row ? 0 :
+                i == (unsigned)wps->stock.mode ? LCD_WIDTH : 2 * LCD_WIDTH;
+        ui_page_set(&wps->page, &wps->view[panel[i]], UI_X, x);
+    }
+    ui_page_set(&wps->page, row, UI_OFFSET_X, 0);
+    ui_page_tween(&wps->page, &wps->volume_reveal, row, UI_OFFSET_X,
+                  -LCD_WIDTH, CLASSIC_SLIDE_FRAMES, false, now);
+    wps->volume_reveal.tween.easing = UI_EASE_QUAD;
+    wps->stock_row = wps->stock.mode;
 }
 
 void native_wps_open(const struct wps_state *state)
 {
     (void)state;
-    if (wps_handle <= 0 || active)
+    if (wps_handle <= 0 || wps)
         return;
     painted_art = false;
     wps = core_get_data_pinned(wps_handle);
@@ -1444,6 +1944,8 @@ void native_wps_open(const struct wps_state *state)
 
     wps->classic =
         wps->theme.style[UI_STYLE_WPS_LAYOUT] == UI_WPS_LAYOUT_CLASSIC;
+    wps->stock_controls = wps->classic &&
+        wps->theme.style[UI_STYLE_MENU_TREE] == UI_MENU_TREE_STOCK;
     label_set(&wps->title, ui_theme_font_load(&wps->theme, UI_FONT_WPS_TITLE, 48),
               wps->title_text, sizeof(wps->title_text));
     label_set(&wps->artist, ui_theme_font_load(&wps->theme,
@@ -1459,20 +1961,37 @@ void native_wps_open(const struct wps_state *state)
     wps->title.scroll = wps->artist.scroll = true;
     if (wps->classic)
     {
-        /* These share the artist and index fonts; close unloads those. */
+        /* The album shares the artist's font and the times their own;
+         * close unloads those. */
         label_set(&wps->album, wps->artist.font, wps->album_text,
                   sizeof(wps->album_text));
-        label_set(&wps->elapsed, wps->index.font, wps->elapsed_text,
+        label_set(&wps->remaining,
+                  ui_theme_font_load(&wps->theme, UI_FONT_WPS_TIME, 48),
+                  wps->remaining_text, sizeof(wps->remaining_text));
+        wps->remaining.right = true;
+        label_set(&wps->elapsed, wps->remaining.font, wps->elapsed_text,
                   sizeof(wps->elapsed_text));
         wps->album.scroll = true;
         wps->chrome_ready = native_chrome_open(&wps->chrome, &wps->theme);
+        /* Time in Title shows "Now Playing" for 2 s, as the lists do */
+        wps->chrome.title_until = current_tick + 2 * HZ;
         setup_classic();
+        wps->ultra.on = ui_theme_ultra();
+        wps->ultra.gloss_box = (struct ui_rect){ WPS_CLASSIC_PROGRESS_X,
+            WPS_CLASSIC_PROGRESS_TOP + WPS_CLASSIC_BAR_Y,
+            WPS_CLASSIC_PROGRESS_WIDTH,
+            CLASSIC_BAR_VIEW };
     }
     else
         setup_page();
     cider_wps_enter();
     repaint = true;
     active = true;
+}
+
+void native_wps_suspend(bool suspend)
+{
+    active = wps && !suspend;
 }
 
 bool native_wps_active(void)
@@ -1482,7 +2001,57 @@ bool native_wps_active(void)
 
 bool native_wps_animating(void)
 {
-    return active && wps->page.tracks;
+    return active && (wps->page.tracks || ultra_wps_busy(&wps->ultra));
+}
+
+/* Fruit Company Ultra dissolves the title block and the cover from the
+ * pixels on screen, which are still the old track's. */
+static void ultra_capture(const struct wps_state *state, bool submit)
+{
+    if (!submit || !wps->ultra.live || wps->landing ||
+        wps->current_art_only || wps->cover_backdrop)
+        return;
+    static const struct ui_rect none, text = { CLASSIC_TEXT_X,
+        CLASSIC_TITLE_Y, CLASSIC_TEXT_WIDTH,
+        CLASSIC_INDEX_Y + CLASSIC_LINE - CLASSIC_TITLE_Y };
+    static const struct ui_rect cover = { CLASSIC_ART_X, CLASSIC_ART_Y,
+        CLASSIC_ART_WIDTH, CLASSIC_ART_NEAR + 1 + CLASSIC_REFLECTION };
+    /* The progress bar over the reflection keeps its own motion. */
+    static const struct ui_rect bar = { WPS_CLASSIC_PROGRESS_X, WPS_CLASSIC_PROGRESS_TOP,
+        CLASSIC_ART_X + CLASSIC_ART_WIDTH - WPS_CLASSIC_PROGRESS_X,
+        LCD_HEIGHT - WPS_CLASSIC_PROGRESS_TOP };
+    const struct mp3entry *track = state->id3;
+    if (track && *track->path && *wps->progress.path &&
+        strcmp(track->path, wps->progress.path))
+        ultra_wps_fade(&wps->ultra, ULTRA_FADE_TEXT, text, none, ULTRA_SLIDE,
+                       ULTRA_TEXT_FRAMES);
+    if (album_art_current() != wps->art_handle ||
+        album_art_generation() != wps->art_generation)
+        ultra_wps_fade(&wps->ultra, ULTRA_FADE_COVER, cover, bar, 0,
+                       ULTRA_COVER_FRAMES);
+}
+
+int native_wps_timeout(void)
+{
+    bool settled = false;
+    int meter_ticks = 0;
+#ifdef IPOD_6G
+    if (active && lcd_active() && !rock_ui_raw())
+    {
+        settled = !wps->page.tracks && !wps->volume_visible && !repaint &&
+                  !wps->wait_for_blur && !wps->labels_frozen;
+        if (settled && global_settings.scrolling_enabled)
+        {
+            settled = wps->title.width <= view_bounds(WPS_TITLE).width &&
+                      wps->artist.width <= view_bounds(WPS_ARTIST).width &&
+                      (!wps->classic ||
+                       wps->album.width <= view_bounds(WPS_ALBUM).width);
+        }
+        if (!wps->classic)
+            meter_ticks = MAX(1, wps->meter_due - current_tick);
+    }
+#endif
+    return ui_idle_wps_timeout(cider_active(), settled, meter_ticks);
 }
 
 void native_wps_render(const struct wps_state *state, bool submit)
@@ -1497,8 +2066,7 @@ void native_wps_render(const struct wps_state *state, bool submit)
     cider_spectrum_wps(visible && remote);
     if (!visible)
     {
-        ui_perf_end(wps->motion_trace);
-        wps->motion_trace = 0;
+        ui_motion_end(&wps->motion_trace);
         wps->motion_tried = false;
         return;
     }
@@ -1506,7 +2074,8 @@ void native_wps_render(const struct wps_state *state, bool submit)
     struct cider_status source = {0};
     if (remote)
         cider_status(&source);
-    if (wps->cover_backdrop || wps->wait_for_blur || wps->landing)
+    if (wps->cover_backdrop || wps->wait_for_blur || wps->landing ||
+        wps->turn_cover > 0)
     {
         bool same = remote == wps->progress.remote;
         if (same && state->id3 && *state->id3->path && *wps->progress.path)
@@ -1523,21 +2092,44 @@ void native_wps_render(const struct wps_state *state, bool submit)
         if (!same)
         {
             wps->landing = NULL;
+            if (wps->turn_cover > 0)
+            {
+                wps->turn_cover = 0;
+                ui_page_invalidate(&wps->page, view_bounds(WPS_COVER));
+            }
             wps->current_art_only = wps->cover_backdrop = wps->wait_for_blur = false;
             wps->background = -1;
             wps->blur_generation = (unsigned)-1;
         }
     }
+    if (wps->ultra.on)
+        ultra_capture(state, submit);
     refresh_art();
     uint32_t now = USEC_TIMER;
     refresh_labels(state, remote, now);
     refresh_volume(&source, remote, now);
+    int shuffle = remote ? source.shuffle :
+                  playlist_get_current()->shuffle_mode;
+    ui_page_set(&wps->page, &wps->view[WPS_SHUFFLE], UI_OPACITY,
+                shuffle != SHUFFLE_OFF ? UI_FULL_OPACITY : 0);
+    if (wps->stock_controls)
+        refresh_stock_row(now);
     if (wps->classic)
     {
-        bool shuffle = remote ? source.shuffle :
-                       global_settings.playlist_shuffle;
-        ui_page_set(&wps->page, &wps->view[WPS_SHUFFLE], UI_OPACITY,
-                    shuffle ? UI_FULL_OPACITY : 0);
+        int repeat = remote ? cider_mode_get(CIDER_MODE_REPEAT) :
+                     global_settings.repeat_mode;
+        bool repeat_visible = repeat == REPEAT_ALL || repeat == REPEAT_ONE;
+        ui_page_set(&wps->page, &wps->view[WPS_SHUFFLE], UI_X,
+                    repeat_visible ? CLASSIC_REPEAT_X - CLASSIC_MODE_GAP -
+                                     CLASSIC_SHUFFLE_WIDTH :
+                                     CLASSIC_SHUFFLE_X);
+        if (repeat != wps->repeat_mode)
+        {
+            wps->repeat_mode = repeat;
+            ui_page_invalidate(&wps->page, view_bounds(WPS_STOCK_REPEAT));
+        }
+        ui_page_set(&wps->page, &wps->view[WPS_STOCK_REPEAT], UI_OPACITY,
+                    repeat_visible ? UI_FULL_OPACITY : 0);
     }
     if (wps->chrome_ready && native_chrome_poll(&wps->chrome))
         ui_page_invalidate(&wps->page, view_bounds(WPS_HEADER));
@@ -1547,10 +2139,12 @@ void native_wps_render(const struct wps_state *state, bool submit)
                             "wps-seek-progress" :
                             wps->page.tracks == &wps->blur_reveal ?
                             "wps-blur-ready" : "wps-volume";
-        wps->motion_trace = ui_perf_begin(route);
+        wps->motion_trace = ui_motion_begin(route);
         wps->motion_tried = true;
     }
     ui_page_step(&wps->page, now);
+    if (wps->ultra.on)
+        ultra_wps_step(&wps->ultra, &wps->page, now);
     if (!wps->classic)
         refresh_meter(remote);
     if (repaint || !submit)
@@ -1558,14 +2152,20 @@ void native_wps_render(const struct wps_state *state, bool submit)
         repaint = false;
         ui_page_invalidate(&wps->page, view_bounds(WPS_ROOT));
     }
-    if (submit)
-        ui_page_draw(&wps->page);
+    if (wps->ultra.on)
+        ultra_wps_draw(&wps->ultra, &wps->page, submit);
     else
-        ui_page_paint(&wps->page);
+    {
+        struct ui_rect damage = ui_page_paint(&wps->page);
+        if (submit)
+        {
+            ui_mark_dirty_rect(SCREEN_MAIN, damage.x, damage.y, damage.width, damage.height);
+            ui_flush_dirty();
+        }
+    }
     if (!wps->page.tracks && wps->motion_tried)
     {
-        ui_perf_end(wps->motion_trace);
-        wps->motion_trace = 0;
+        ui_motion_end(&wps->motion_trace);
         wps->motion_tried = false;
     }
     if (remote)
@@ -1604,6 +2204,14 @@ void native_wps_paint_handoff(const struct wps_state *state,
     }
 }
 
+/* Finish the handoff with the same snapshot as its moving frames. The
+ * regular WPS loop picks up later artwork, labels and palette changes. */
+void native_wps_paint_prepared(void)
+{
+    ui_page_invalidate(&wps->page, view_bounds(WPS_ROOT));
+    ui_page_paint(&wps->page);
+}
+
 void native_wps_invalidate(void)
 {
     repaint = true;
@@ -1611,18 +2219,21 @@ void native_wps_invalidate(void)
 
 void native_wps_close(void)
 {
-    if (!active)
+    if (!wps)
         return;
     active = false;
     wps->landing = NULL;
-    ui_perf_end(wps->motion_trace);
+    ui_motion_end(&wps->motion_trace);
     ui_page_cancel_tracks(&wps->page);
+    ultra_wps_close(&wps->ultra);
     if (wps->title.font >= 0)
         font_unload(wps->title.font);
     if (wps->artist.font >= 0)
         font_unload(wps->artist.font);
     if (wps->index.font >= 0)
         font_unload(wps->index.font);
+    if (wps->classic && wps->remaining.font >= 0)
+        font_unload(wps->remaining.font);
     if (wps->volume_font >= 0)
         font_unload(wps->volume_font);
     if (wps->chrome_ready)

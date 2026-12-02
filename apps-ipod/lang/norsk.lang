@@ -12371,23 +12371,6 @@
   </voice>
 </phrase>
 <phrase>
-  id: LANG_HOTKEY_WPS
-  desc: hotkey menu
-  user: core
-  <source>
-    *: none
-    hotkey: "WPS Hotkey"
-  </source>
-  <dest>
-    *: none
-    hotkey: "WPS-hurtigtast"
-  </dest>
-  <voice>
-    *: none
-    hotkey: "WPS-hurtigtast"
-  </voice>
-</phrase>
-<phrase>
   id: LANG_TOUCHSCREEN_RESET_CALIBRATION
   desc: in Settings -> General -> Display -> Touchscreen Settings
   user: core
@@ -15597,5 +15580,33 @@
   </dest>
   <voice>
     *: "Norsk"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_USB_STOCK_CONNECTED
+  desc: first line of the stock USB connection screen
+  user: core
+  <source>
+    *: "Connected"
+  </source>
+  <dest>
+    *: "Tilkoblet"
+  </dest>
+  <voice>
+    *: "Tilkoblet"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_USB_STOCK_EJECT_BEFORE_DISCONNECT
+  desc: second line of the stock USB connection screen
+  user: core
+  <source>
+    *: "Eject before disconnecting."
+  </source>
+  <dest>
+    *: "Mat ut før frakobling"
+  </dest>
+  <voice>
+    *: "Mat ut før frakobling"
   </voice>
 </phrase>

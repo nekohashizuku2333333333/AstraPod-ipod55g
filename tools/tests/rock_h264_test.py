@@ -3,17 +3,18 @@
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 root = Path(__file__).resolve().parents[2]
 out = Path(sys.argv[1]).resolve()
 out.mkdir(parents=True, exist_ok=True)
 stubs = out / "headers"
 stubs.mkdir(exist_ok=True)
-for name in ("system.h", "file.h", "backlight.h", "button.h", "crc32.h",
+for name in ("system.h", "file.h", "backlight.h", "crc32.h",
              "dir.h", "font.h", "lang.h", "lcd.h", "menu.h", "misc.h",
              "rbpaths.h", "settings.h", "sound.h", "splash.h", "config.h"):
     (stubs / name).write_text("")
-(stubs / "kernel.h").write_text("#include <stdbool.h>\nunsigned int thread_self(void);\n")
+(stubs / "kernel.h").write_text("#include <stdbool.h>\nunsigned int thread_self(void);\nextern volatile long current_tick;\n#define HZ 100\n")
 (stubs / "rbendian.h").write_text("#include <endian.h>\n#define betoh32 be32toh\n")
 source = root / "apps/plugins/h264_player"
 fixture = root / "tools/tests/fixtures/rock-h264"
@@ -43,7 +44,9 @@ subprocess.run([
     "-fsanitize=address,undefined", "-DHAVE_HW_H264",
     "-I", stubs, "-I", fixture, "-I", source,
     "-I", root / "apps-ipod", "-I", root / "firmware/export",
+        "-I", root / "firmware/target/arm/s5l8702/ipod6g",
     fixture / "probe.c", staged, source / "mp4_demux.c",
     root / "apps-ipod/plugins/rock_h264.c", "-o", binary,
 ], check=True)
-subprocess.run([binary, video, broken, with_audio], check=True)
+with TemporaryDirectory(dir=out) as playback_dir:
+    subprocess.run([binary, video, broken, with_audio], cwd=playback_dir, check=True)

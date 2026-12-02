@@ -29,6 +29,7 @@
 #include "panic.h"
 #include "string-extra.h"
 #include "audio/pcm_record.h"
+#include "audio/voice_memo_filter.h"
 #include "codecs.h"
 #include "logf.h"
 #include "thread.h"
@@ -177,6 +178,7 @@ static unsigned long sample_rate;        /* Samplerate setting in HZ       */
 static int           num_channels;       /* Current number of channels     */
 static struct encoder_config enc_config; /* Current encoder configuration  */
 static unsigned int  pre_record_seconds; /* Pre-record time in seconds     */
+static struct voice_memo_filter memo_filter;
 
 /****************************************************************************
   Use 2 circular buffers:
@@ -1539,9 +1541,10 @@ static void on_recording_options(struct audio_recording_options *options)
     pre_record_seconds = options->rec_prerecord_time;
     enc_config         = options->enc_config;
     enc_config.afmt    = afmt;
+    int source_flags   = options->rec_source_flags;
 
-    audio_set_input_source(rec_source,
-                           options->rec_source_flags | SRCF_RECORDING);
+    audio_set_input_source(rec_source, SRCF_RECORDING |
+                           (source_flags & ~PCMREC_SRCF_VOICE_MEMO));
     queue_reply(&audio_queue, 0);  /* Let caller go */
 
     /* Pick appropriate PCM copy routine */
@@ -1573,6 +1576,10 @@ static void on_recording_options(struct audio_recording_options *options)
         sampr = rec_freq_sampr[frequency];
 
     update_samplerate_config(sampr);
+
+    bool filter_memo = (source_flags & PCMREC_SRCF_VOICE_MEMO) &&
+                       num_channels == 1 && afmt == AFMT_PCM_WAV;
+    voice_memo_filter_init(&memo_filter, filter_memo ? sample_rate : 0);
 
     /* Set monitoring */
     audio_set_output_source(rec_source);
@@ -1744,6 +1751,7 @@ static void on_record_resume(void)
 /* Called by audio thread when recording is initialized */
 void audio_recording_handler(struct queue_event *ev)
 {
+    struct queue_event pending_usb = { .id = Q_NULL };
 #ifdef HAVE_PRIORITY_SCHEDULING
     /* Get current priorities since they get changed */
     int old_prio = thread_get_priority(audio_thread_id);
@@ -1803,11 +1811,17 @@ void audio_recording_handler(struct queue_event *ev)
             LOGFQUEUE("record < SYS_USB_CONNECTED");
             if (record_state != REC_STATE_IDLE)
             {
-                LOGFQUEUE("  still recording");
+                /* The UI must finish the recording first. Preserve the
+                 * handover so the audio thread can acknowledge after close. */
+                pending_usb = *ev;
                 break;
             }
 
             goto recording_done;
+
+        case SYS_USB_DISCONNECTED:
+            pending_usb.id = Q_NULL;
+            break;
         } /* switch */
 
         int timeout;
@@ -1851,6 +1865,8 @@ recording_done:
     thread_set_priority(audio_thread_id, old_prio);
     codec_thread_set_priority(old_cod_prio);
 #endif
+    if (ev->id == Q_AUDIO_CLOSE_RECORDING && pending_usb.id == SYS_USB_CONNECTED)
+        *ev = pending_usb;
 }
 
 
@@ -1884,6 +1900,10 @@ static int enc_pcmbuf_read(void *buffer, int count)
         }
 
         pcm_copyfn(buffer, pcmbuf_ptr(pcm_ridx), size);
+
+        /* WAV reads and advances each mono block once. */
+        if (memo_filter.sections)
+            voice_memo_filter_apply(&memo_filter, buffer, count);
 
         if (avail >= sample_rate*PCM_SAMP_SIZE*PCM_BOOST_SECONDS ||
             avail >= PCM_BUF_SIZE*1/2)

@@ -151,6 +151,25 @@ static bool query_row(struct library_query *query, int index,
                     (query->wanted == index || query->wanted == end ||
                      contains(page, query->wanted)))
                     query->wanted = query->offset = end;
+                else if (query != &track_query && page->offset > 0 &&
+                         index < page->offset + 8 &&
+                         (query->wanted == index ||
+                          query->wanted == page->offset - 1 ||
+                          contains(page, query->wanted)))
+                {
+                    int prev = page->offset - 1;
+                    bool have_prev = false;
+                    for (int j = 0; j < PAGE_SLOTS; j++)
+                        if (pages[j].query == query && pages[j].count &&
+                            contains(&pages[j], prev))
+                            have_prev = true;
+                    if (!have_prev)
+                    {
+                        query->wanted = prev;
+                        query->offset = page->offset >= CIDER_PAGE_ROWS
+                                      ? page->offset - CIDER_PAGE_ROWS : 0;
+                    }
+                }
             }
             return true;
         }
@@ -246,10 +265,20 @@ static unsigned int next_query(struct library_query *query, char *out,
     return n;
 }
 
+unsigned int cider_library_next_list(char *out, unsigned int size, uint32_t gen)
+{
+    return library_open ? next_query(library_query, out, size, gen) : 0;
+}
+
+unsigned int cider_library_next_tracks(char *out, unsigned int size, uint32_t gen)
+{
+    return next_query(&track_query, out, size, gen);
+}
+
 unsigned int cider_library_next(char *out, unsigned int size, uint32_t gen)
 {
-    unsigned int n = next_query(&track_query, out, size, gen);
-    return n || !library_open ? n : next_query(library_query, out, size, gen);
+    unsigned int n = cider_library_next_tracks(out, size, gen);
+    return n ? n : cider_library_next_list(out, size, gen);
 }
 
 static bool field(const char **p, const char *end, char *out, unsigned int size)
