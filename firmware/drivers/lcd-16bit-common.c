@@ -219,7 +219,13 @@ void lcd_fillrect(int x, int y, int width, int height)
 
 /* Draw a partial monochrome bitmap */
 
-void ICODE_ATTR lcd_mono_bitmap_part(const unsigned char *src, int src_x,
+/* Keep the 5G interrupt stacks within physical IRAM with newer GCC. */
+#if defined(IPOD_VIDEO) && __GNUC__ >= 12
+void
+#else
+void ICODE_ATTR
+#endif
+lcd_mono_bitmap_part(const unsigned char *src, int src_x,
                                      int src_y, int stride, int x, int y,
                                      int width, int height)
 {
