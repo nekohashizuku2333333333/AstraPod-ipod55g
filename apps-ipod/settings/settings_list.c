@@ -2393,7 +2393,11 @@ const struct settings_list settings[] = {
                   "spike caption scroll", NULL),
     OFFON_SETTING(0, animations, LANG_UI_ANIMATIONS, true, "animations", NULL),
     /* The Native theme picker accepts built-in and custom names. */
+#ifdef IPOD_VIDEO
+    TEXT_SETTING(0, native_theme, "native theme", "fruit-company", NULL, NULL),
+#else
     TEXT_SETTING(0, native_theme, "native theme", "scrim", NULL, NULL),
+#endif
 };
 
 const int nb_settings = sizeof(settings)/sizeof(*settings);

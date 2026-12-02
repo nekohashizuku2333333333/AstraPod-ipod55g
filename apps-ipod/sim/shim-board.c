@@ -115,11 +115,19 @@ void piezo_button_beep(bool beep, bool force)
     (void)force;
 }
 
+#ifdef IPOD_VIDEO
+void piezo_play(unsigned short inv_freq, unsigned char form)
+{
+    (void)inv_freq;
+    (void)form;
+}
+#else
 void piezo_play(unsigned int frequency, unsigned int duration)
 {
     (void)frequency;
     (void)duration;
 }
+#endif
 
 /* main.c's storage-failure screen. Defined per target under firmware/target/,
  * none of which is built here. */

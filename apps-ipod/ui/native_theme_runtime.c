@@ -21,6 +21,9 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(SIMULATOR) && defined(__linux__)
+#include <strings.h>
+#endif
 
 #define NATIVE_THEME_DIR ROCKBOX_DIR "/native-themes"
 #define NATIVE_THEME_EXT ".podtheme"
